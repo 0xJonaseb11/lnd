@@ -241,12 +241,16 @@ const (
 	// new RBF-based co-op close protocol is supported.
 	RbfCoopCloseOptional = 61
 
-	// RbfCoopCloseRequiredStaging is a required feature bit that signals
-	// that the new RBF-based co-op close protocol is supported.
+	// RbfCoopCloseRequiredStaging is the historical required feature bit
+	// for the staging RBF cooperative-close protocol. It is retained only
+	// for recognizing historical feature vectors and must not be advertised
+	// or used for negotiation.
 	RbfCoopCloseRequiredStaging = 160
 
-	// RbfCoopCloseOptionalStaging is an optional feature bit that signals
-	// that the new RBF-based co-op close protocol is supported.
+	// RbfCoopCloseOptionalStaging is the historical optional feature bit
+	// for the staging RBF cooperative-close protocol. It is retained only
+	// for recognizing historical feature vectors and must not be advertised
+	// or used for negotiation.
 	RbfCoopCloseOptionalStaging = 161
 
 	// ScriptEnforcedLeaseRequired is a required feature bit that signals
@@ -429,6 +433,13 @@ func NewRawFeatureVector(bits ...FeatureBit) *RawFeatureVector {
 // IsEmpty returns whether the feature vector contains any feature bits.
 func (fv RawFeatureVector) IsEmpty() bool {
 	return len(fv.features) == 0
+}
+
+// NumFeatures returns the number of populated bits retained by the vector.
+// Callers that account for decoded memory can use the count without exposing
+// the internal map or allocating a separate bit slice.
+func (fv RawFeatureVector) NumFeatures() int {
+	return len(fv.features)
 }
 
 // OnlyContains determines whether only the specified feature bits are found.

@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -672,11 +673,16 @@ func TestRejectedCribTransaction(t *testing.T) {
 			broadcastErr: lnwallet.ErrMempoolFee,
 		},
 		{
-			// We map a rejected rbf transaction to ErrDoubleSpend
-			// in lnd.
-			name: "Crib tx is rejected because of a " +
-				"rbf transaction not succeeding",
+			name:         "Crib transaction input is already spent",
 			broadcastErr: lnwallet.ErrDoubleSpend,
+		},
+		{
+			// The wallet returns ErrInsufficientFee when another
+			// transaction spending the input is already in the
+			// mempool.
+			name: "Crib replacement pays " +
+				"insufficient fee",
+			broadcastErr: chain.ErrInsufficientFee,
 		},
 		{
 			name: "Crib tx is rejected with an " +
@@ -1065,6 +1071,14 @@ func newMockSweeperFull(t *testing.T) *mockSweeperFull {
 		sweepChan:   make(chan input.Input, 1),
 		t:           t,
 	}
+}
+
+func (s *mockSweeperFull) PublishPreSignedTx(
+	sweep.PreSignedTxRequest) (<-chan sweep.Result, error) {
+
+	c := make(chan sweep.Result, 1)
+
+	return c, nil
 }
 
 func (s *mockSweeperFull) sweepInput(input input.Input,

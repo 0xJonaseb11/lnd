@@ -1230,12 +1230,12 @@ func getAddressBip32Derivation(t testing.TB, addr string,
 	path[2] += hdkeychain.HardenedKeyStart
 
 	return &psbt.Bip32Derivation{
-			PubKey:    pubKeyBytes,
-			Bip32Path: path,
-		}, &psbt.TaprootBip32Derivation{
-			XOnlyPubKey: pubKeyBytes[1:],
-			Bip32Path:   path,
-		}
+		PubKey:    pubKeyBytes,
+		Bip32Path: path,
+	}, &psbt.TaprootBip32Derivation{
+		XOnlyPubKey: pubKeyBytes[1:],
+		Bip32Path:   path,
+	}
 }
 
 // fundPsbtCoinSelect calls the FundPsbt RPC on the given node using the coin
@@ -1658,9 +1658,8 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 
 	chanSize := btcutil.Amount(walletUtxo.AmountSat / 2)
 
-	// We use STATIC_REMOTE_KEY channels to easily generate sweeps without
-	// anchor sweeps interfering.
-	cType := lnrpc.CommitmentType_STATIC_REMOTE_KEY
+	// Use anchor channels, which are the oldest supported channel type.
+	cType := lnrpc.CommitmentType_ANCHORS
 
 	// We open a normal channel so that we can force-close it and produce
 	// a sweeper originating utxo.
@@ -1672,13 +1671,14 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 	channelPoint := lntest.ChanPointFromPendingUpdate(update)
 	ht.MineBlocksAndAssertNumTxes(1, 2)
 
-	// Now force close the channel by dave to generate a utxo which is
-	// swept by the sweeper. We have STATIC_REMOTE_KEY Channel Types.
+	// Now force close the channel by Dave to generate a UTXO which is
+	// swept by the sweeper.
 	ht.CloseChannelAssertPending(dave, channelPoint, true)
 	ht.MineBlocksAndAssertNumTxes(1, 1)
 
-	// Make sure Carol sees her to_remote output from the force close tx.
-	ht.AssertNumPendingSweeps(carol, 1)
+	// Make sure Carol sees her to_remote output and anchor output from the
+	// force close transaction.
+	ht.AssertAtLeastNumPendingSweeps(carol, 2)
 
 	// We wait for the to_remote sweep tx.
 	ht.AssertNumUTXOsUnconfirmed(carol, 1)
@@ -1687,12 +1687,12 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 	// channel with all available utxos.
 	carolBalance := carol.RPC.WalletBalance()
 
-	// The max chan size needs to account for the fee opening the channel
-	// itself.
-	// NOTE: We need to always account for a change here, because their is
-	// an inaccurarcy in the backend code.
+	// The maximum channel size needs to account for the funding transaction
+	// fee and the anchor channel wallet reserve. We always account for a
+	// change output due to an inaccuracy in the backend code.
 	chanSize = btcutil.Amount(carolBalance.TotalBalance) -
-		fundingFee(2, true)
+		fundingFee(2, true) -
+		btcutil.Amount(carolBalance.ReservedBalanceAnchorChan)
 
 	// Now open a channel of this amount via a psbt workflow.
 	// At this point, we can begin our PSBT channel funding workflow. We'll
@@ -1738,6 +1738,13 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 	// We expect 2 confirmed utxos, the change of the prior successful
 	// channel opening and the confirmed to_remote output.
 	ht.AssertNumUTXOsConfirmed(carol, 2)
+
+	// Wait for the force closed channel to be fully resolved on Carol's
+	// side. Until it is, the wallet still counts it towards the anchor
+	// channel reserve, and the PSBT verify step below would reject the
+	// maximum-sized funding transaction for leaving insufficient funds
+	// for fee bumping anchor channel closings.
+	ht.AssertNumPendingForceClose(carol, 0)
 
 	// We fund the psbt request again and now all utxo are stable and can
 	// finally be used to fund the channel.
@@ -1790,17 +1797,18 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 	block := ht.MineBlocksAndAssertNumTxes(1, 1)[0]
 	ht.AssertTxInBlock(block, txHash)
 
-	// Now we do the same but instead use preselected utxos to verify that
-	// these utxos respects the utxo restrictions on sweeper unconfirmed
-	// inputs as well.
+	// Now we do the same but instead use preselected UTXOs to verify that
+	// these UTXOs respect the restrictions on unconfirmed sweeper inputs as
+	// well.
 
-	// Now force close the channel by dave to generate a utxo which is
-	// swept by the sweeper. We have STATIC_REMOTE_KEY Channel Types.
+	// Force close the channel by Dave to generate a UTXO which is swept by
+	// the sweeper.
 	ht.CloseChannelAssertPending(dave, channelPoint2, true)
 	ht.MineBlocksAndAssertNumTxes(1, 1)
 
-	// Make sure Carol sees her to_remote output from the force close tx.
-	ht.AssertNumPendingSweeps(carol, 1)
+	// Make sure Carol sees her to_remote output and anchor output from the
+	// force close transaction.
+	ht.AssertAtLeastNumPendingSweeps(carol, 2)
 
 	// We wait for the to_remote sweep tx of channelPoint2.
 	utxos := ht.AssertNumUTXOsUnconfirmed(carol, 1)
@@ -1809,14 +1817,12 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 	// channel with all available utxos.
 	carolBalance = carol.RPC.WalletBalance()
 
-	// The max chan size needs to account for the fee opening the channel
-	// itself.
-	// NOTE: We need to always account for a change here, because their is
-	// an inaccurarcy in the backend code calculating the fee of a 1 input
-	// one output transaction, it always account for a channge in that case
-	// as well.
+	// The maximum channel size needs to account for the funding transaction
+	// fee and the anchor channel wallet reserve. We always account for a
+	// change output due to an inaccuracy in the backend code.
 	chanSize = btcutil.Amount(carolBalance.TotalBalance) -
-		fundingFee(2, true)
+		fundingFee(2, true) -
+		btcutil.Amount(carolBalance.ReservedBalanceAnchorChan)
 
 	// Now open a channel of this amount via a psbt workflow.
 	// At this point, we can begin our PSBT channel funding workflow. We'll
@@ -1886,6 +1892,11 @@ func testPsbtChanFundingWithUnstableUtxos(ht *lntest.HarnessTest) {
 	// We expect 2 confirmed utxos, the change of the last successful
 	// channel opening and the confirmed to_remote output of channelPoint2.
 	ht.AssertNumUTXOsConfirmed(carol, 2)
+
+	// As above, wait for the force closed channel to be fully resolved
+	// so it no longer counts towards the anchor channel reserve checked
+	// by the PSBT verify step below.
+	ht.AssertNumPendingForceClose(carol, 0)
 
 	// After the confirmation of the sweep to_remote output the funding
 	// will now proceed.
@@ -2040,4 +2051,95 @@ func testFundPsbtCustomLock(ht *lntest.HarnessTest) {
 	ht.Logf("Verifying lease expiration...")
 	leasesRespAfter := alice.RPC.ListLeases()
 	require.Empty(ht, leasesRespAfter.LockedUtxos)
+}
+
+// testFundPsbtNoExpiryLease verifies that an unused input stays reserved across
+// restart, can be owner-released, and needs no lease after its first spend.
+func testFundPsbtNoExpiryLease(ht *lntest.HarnessTest) {
+	// Arrange one confirmed input so its absence from eligible candidates
+	// proves reservation, and its reappearance proves owner cancellation.
+	alice := ht.NewNode("Alice", nil)
+	ht.FundNumCoins(alice, 1)
+	input := ht.AssertNumUTXOsConfirmed(alice, 1)[0].Outpoint
+	lockID := ht.Random32Bytes()
+	aliceAddr := alice.RPC.NewAddress(&lnrpc.NewAddressRequest{
+		Type: lnrpc.AddressType_WITNESS_PUBKEY_HASH,
+	})
+
+	// Act by funding without a timeout or a user-supplied confirmation
+	// count. The selected input remains unused until the later publication.
+	fundResp := alice.RPC.FundPsbt(&walletrpc.FundPsbtRequest{
+		Template: &walletrpc.FundPsbtRequest_Raw{
+			Raw: &walletrpc.TxTemplate{
+				Outputs: map[string]uint64{
+					aliceAddr.Address: 100_000,
+				},
+			},
+		},
+		Fees: &walletrpc.FundPsbtRequest_SatPerVbyte{
+			SatPerVbyte: 2,
+		},
+		MinConfs:           1,
+		CustomLockId:       lockID,
+		InputLeaseNoExpiry: true,
+	})
+
+	// Assert the funding response reports the selected input's policy, and
+	// restarting before broadcast preserves both the policy and exclusion.
+	require.Len(ht, fundResp.LockedUtxos, 1)
+	require.True(ht, fundResp.LockedUtxos[0].NoExpiry)
+	require.Equal(
+		ht, lntest.LnrpcOutpointToStr(input),
+		lntest.LnrpcOutpointToStr(fundResp.LockedUtxos[0].Outpoint),
+	)
+	ht.RestartNode(alice)
+	leases := alice.RPC.ListLeases().LockedUtxos
+	require.Len(ht, leases, 1)
+	require.True(ht, leases[0].NoExpiry)
+	require.Equal(ht, lockID, leases[0].Id)
+	ht.AssertNumUTXOsConfirmed(alice, 0)
+
+	// Act through owner cancellation while the input is still unspent. This
+	// must restore eligibility without waiting for a block or a deadline.
+	_, err := alice.RPC.WalletKit.ReleaseOutput(
+		ht.Context(), &walletrpc.ReleaseOutputRequest{
+			Id:       lockID,
+			Outpoint: input,
+		},
+	)
+	require.NoError(ht, err)
+	ht.AssertUTXOInWallet(alice, input, "")
+	require.Empty(ht, alice.RPC.ListLeases().LockedUtxos)
+
+	// Reacquire the input through LeaseOutput before spending the original
+	// PSBT, covering both entry points without creating a second lifetime.
+	leaseResp, err := alice.RPC.WalletKit.LeaseOutput(
+		ht.Context(), &walletrpc.LeaseOutputRequest{
+			Id:       lockID,
+			Outpoint: input,
+			NoExpiry: true,
+		},
+	)
+	require.NoError(ht, err)
+	require.True(ht, leaseResp.NoExpiry)
+	ht.AssertNumUTXOsConfirmed(alice, 0)
+	finalizeResp := alice.RPC.FinalizePsbt(&walletrpc.FinalizePsbtRequest{
+		FundedPsbt: fundResp.FundedPsbt,
+	})
+	alice.RPC.PublishTransaction(&walletrpc.Transaction{
+		TxHex: finalizeResp.RawFinalTx,
+	})
+	ht.MineBlocksAndAssertNumTxes(1, 1)
+
+	// Assert after wallet synchronization that the first confirmed spend
+	// removes the lease. Only the spending transaction's output and change
+	// are selectable; spend tracking excludes the original input without a
+	// retained reservation.
+	for _, utxo := range ht.AssertNumUTXOsConfirmed(alice, 2) {
+		require.NotEqual(
+			ht, lntest.LnrpcOutpointToStr(input),
+			lntest.LnrpcOutpointToStr(utxo.Outpoint),
+		)
+	}
+	require.Empty(ht, alice.RPC.ListLeases().LockedUtxos)
 }

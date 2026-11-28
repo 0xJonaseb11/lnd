@@ -8,71 +8,69 @@ import (
 )
 
 var (
-	// errUnsupportedCommitmentType is an error returned when a specific
+	// errUnsupportedChannelType is an error returned when a specific
 	// channel commitment type is being explicitly negotiated but either
 	// peer of the channel does not support it.
 	errUnsupportedChannelType = errors.New("requested channel type " +
 		"not supported")
+
+	// ErrDeprecatedChanType is returned when the caller of our own RPC
+	// asks for the legacy or static remote key commitment type. We keep
+	// operating existing channels that use these types, but no longer open
+	// new ones.
+	//
+	// Unlike lnwire.ErrChanTypeDeprecated, which we send to a peer whose
+	// proposal we reject, this never goes on the wire. The audience is our
+	// own operator, who can act on the answer, so it spells out what to use
+	// instead.
+	ErrDeprecatedChanType = errors.New("the legacy and static remote key " +
+		"commitment types are deprecated, new channels must use the " +
+		"anchors commitment type or later")
+
+	// ErrNoAnchorSupport is returned when automatic channel type selection
+	// cannot find mutual support for anchor commitments. We no longer fall
+	// back to an older commitment type in this case.
+	ErrNoAnchorSupport = errors.New("peer does not support the anchors " +
+		"commitment type, which is required for new channels")
 )
 
-// negotiateCommitmentType negotiates the commitment type of a newly opened
-// channel. If a desiredChanType is provided, explicit negotiation for said type
-// will be attempted if the set of both local and remote features support it.
-// Otherwise, implicit negotiation will be attempted.
+// negotiateCommitmentType determines the commitment type of a newly opened
+// channel. If desiredChanType is provided, it is validated against the
+// commitment features supported by both peers. Otherwise, a default type is
+// selected from those features.
 //
-// The returned ChannelType is nil when implicit negotiation is used. An error
-// is only returned if desiredChanType is not supported.
+// The legacy and static remote key commitment types are never selected,
+// whether requested explicitly or reached by falling back. The only exception
+// is an explicit static remote key request when allowStaticRemoteKey is set,
+// which only integration builds can do.
+//
+// On success, the returned ChannelType is non-nil and is signaled on the wire.
+// An error is returned if the requested type is unsupported or deprecated, or
+// if no supported default type can be selected.
 func negotiateCommitmentType(desiredChanType *lnwire.ChannelType, local,
-	remote *lnwire.FeatureVector) (*lnwire.ChannelType,
-	lnwallet.CommitmentType, error) {
+	remote *lnwire.FeatureVector, allowStaticRemoteKey bool) (
+	*lnwire.ChannelType, lnwallet.CommitmentType, error) {
 
-	// BOLT#2 specifies we MUST use explicit negotiation if both peers
-	// signal for it.
-	explicitNegotiation := hasFeatures(
-		local, remote, lnwire.ExplicitChannelTypeOptional,
-	)
-
-	chanTypeRequested := desiredChanType != nil
-
-	switch {
-	case explicitNegotiation && chanTypeRequested:
+	// If a specific channel type was provided, verify it's supported.
+	if desiredChanType != nil {
 		commitType, err := explicitNegotiateCommitmentType(
-			*desiredChanType, local, remote,
+			*desiredChanType, local, remote, allowStaticRemoteKey,
 		)
 
 		return desiredChanType, commitType, err
-
-	// We don't have a specific channel type requested, so we select a
-	// default type as if implicit negotiation were used, and then we
-	// explicitly signal that default type.
-	case explicitNegotiation && !chanTypeRequested:
-		defaultChanType, commitType := implicitNegotiateCommitmentType(
-			local, remote,
-		)
-
-		return defaultChanType, commitType, nil
-
-	// A specific channel type was requested, but we can't explicitly signal
-	// it. So if implicit negotiation wouldn't select the desired channel
-	// type, we must return an error.
-	case !explicitNegotiation && chanTypeRequested:
-		implicitChanType, commitType := implicitNegotiateCommitmentType(
-			local, remote,
-		)
-
-		expected := lnwire.RawFeatureVector(*desiredChanType)
-		actual := lnwire.RawFeatureVector(*implicitChanType)
-		if !expected.Equals(&actual) {
-			return nil, 0, errUnsupportedChannelType
-		}
-
-		return nil, commitType, nil
-
-	default: // !explicitNegotiation && !chanTypeRequested
-		_, commitType := implicitNegotiateCommitmentType(local, remote)
-
-		return nil, commitType, nil
 	}
+
+	// No specific channel type was requested. Select a default type based
+	// on locally-known feature compatibility. This default is then sent
+	// explicitly over the wire.
+	defaultChanType, commitType, err := selectDefaultChannelType(
+		local, remote,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return defaultChanType, commitType, nil
 }
 
 // explicitNegotiateCommitmentType attempts to explicitly negotiate for a
@@ -80,7 +78,8 @@ func negotiateCommitmentType(desiredChanType *lnwire.ChannelType, local,
 // feature bits, we also make sure each feature is supported by both peers. An
 // error is returned if either peer does not support said channel type.
 func explicitNegotiateCommitmentType(channelType lnwire.ChannelType, local,
-	remote *lnwire.FeatureVector) (lnwallet.CommitmentType, error) {
+	remote *lnwire.FeatureVector,
+	allowStaticRemoteKey bool) (lnwallet.CommitmentType, error) {
 
 	channelFeatures := lnwire.RawFeatureVector(channelType)
 
@@ -233,8 +232,12 @@ func explicitNegotiateCommitmentType(channelType lnwire.ChannelType, local,
 		}
 		return lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx, nil
 
-	// Static remote key feature only.
+	// The static remote key type is retained for existing channels, but is
+	// no longer accepted for new ones outside of integration tests.
 	case channelFeatures.OnlyContains(lnwire.StaticRemoteKeyRequired):
+		if !allowStaticRemoteKey {
+			return 0, lnwire.ErrChanTypeDeprecated
+		}
 		if !hasFeatures(local, remote, lnwire.StaticRemoteKeyOptional) {
 			return 0, errUnsupportedChannelType
 		}
@@ -445,26 +448,33 @@ func explicitNegotiateCommitmentType(channelType lnwire.ChannelType, local,
 
 		return lnwallet.CommitmentTypeSimpleTaprootOverlay, nil
 
-	// No features, use legacy commitment type.
+	// An empty channel type asks for the legacy commitment type, which was
+	// removed from the spec in 2024 and which we refuse outright, not by
+	// configuration. Note that this branch performs no feature check of its
+	// own, since the legacy type predates feature bits entirely: any peer
+	// sending an empty channel_type TLV used to get a legacy channel out of
+	// us no matter what either side signalled.
 	case channelFeatures.IsEmpty():
-		return lnwallet.CommitmentTypeLegacy, nil
+		return 0, lnwire.ErrChanTypeDeprecated
 
 	default:
 		return 0, errUnsupportedChannelType
 	}
 }
 
-// implicitNegotiateCommitmentType negotiates the commitment type of a channel
-// implicitly by choosing the latest non-taproot type supported by the local and
-// remote features. Taproot channels must be requested explicitly, keeping
-// implicit opens on channel types that can be used for both public and private
-// channels.
+// selectDefaultChannelType selects a default channel type by choosing the most
+// preferred non-taproot type supported by the local and remote features.
+// Taproot channels must be requested explicitly, so that defaults stay on
+// channel types usable for both public and private channels.
 //
-// TODO(yy): Revisit implicit taproot negotiation once public taproot channel
+// An error is returned if the peers cannot negotiate anchor commitments or a
+// newer explicitly requested type.
+//
+// TODO(yy): Revisit taproot channel selection once public taproot channel
 // announcements are supported.
-func implicitNegotiateCommitmentType(local,
+func selectDefaultChannelType(local,
 	remote *lnwire.FeatureVector) (*lnwire.ChannelType,
-	lnwallet.CommitmentType) {
+	lnwallet.CommitmentType, error) {
 
 	// If both peers are signalling support for anchor commitments with
 	// zero-fee HTLC transactions, we'll use this type.
@@ -474,26 +484,13 @@ func implicitNegotiateCommitmentType(local,
 			lnwire.StaticRemoteKeyRequired,
 		))
 
-		return &chanType, lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx
+		return &chanType, lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx,
+			nil
 	}
 
-	// Since we don't want to support the "legacy" anchor type, we will fall
-	// back to static remote key if the nodes don't support the zero fee
-	// HTLC tx anchor type.
-	//
-	// If both nodes are signaling the proper feature bit for tweakless
-	// commitments, we'll use that.
-	if hasFeatures(local, remote, lnwire.StaticRemoteKeyOptional) {
-		chanType := lnwire.ChannelType(*lnwire.NewRawFeatureVector(
-			lnwire.StaticRemoteKeyRequired,
-		))
-
-		return &chanType, lnwallet.CommitmentTypeTweakless
-	}
-
-	// Otherwise we'll fall back to the legacy type.
-	chanType := lnwire.ChannelType(*lnwire.NewRawFeatureVector())
-	return &chanType, lnwallet.CommitmentTypeLegacy
+	// Static remote key and legacy commitments are retained for existing
+	// channels, but are no longer fallback types for new channels.
+	return nil, 0, ErrNoAnchorSupport
 }
 
 // hasFeatures determines whether a set of features is supported by both the set

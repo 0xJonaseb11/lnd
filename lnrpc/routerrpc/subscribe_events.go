@@ -180,6 +180,9 @@ func rpcFailureResolution(invoiceFailure invoices.FailResolutionResult) (
 	case invoices.ResultExpiryTooSoon:
 		return FailureDetail_INVOICE_EXPIRY_TOO_SOON, nil
 
+	case invoices.ResultHtlcSetExpiryTooSoon:
+		return FailureDetail_INVOICE_EXPIRY_TOO_SOON, nil
+
 	case invoices.ResultCanceled:
 		return FailureDetail_INVOICE_CANCELED, nil
 
@@ -224,6 +227,9 @@ func rpcFailureResolution(invoiceFailure invoices.FailResolutionResult) (
 
 	case invoices.ExternalValidationFailed:
 		return FailureDetail_EXTERNAL_VALIDATION_FAILED, nil
+
+	case invoices.ResultInvoiceInterceptorError:
+		return FailureDetail_INVOICE_INTERCEPTOR_ERROR, nil
 
 	default:
 		return 0, fmt.Errorf("unknown fail resolution: %v",

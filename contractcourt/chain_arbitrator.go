@@ -1205,6 +1205,7 @@ func (c *ChainArbitrator) WatchNewChannel(
 			extractStateNumHint:  lnwallet.GetStateNumHint,
 			auxLeafStore:         c.cfg.AuxLeafStore,
 			auxResolver:          c.cfg.AuxResolver,
+			auxSigner:            c.cfg.AuxSigner,
 			auxCloser:            c.cfg.AuxCloser,
 			chanCloseConfs:       c.cfg.ChannelCloseConfs,
 			notifyEarlyCoopClose: c.cfg.NotifyEarlyClosedChannel,
@@ -1343,7 +1344,7 @@ func (c *ChainArbitrator) FindOutgoingHTLCDeadline(scid lnwire.ShortChannelID,
 // TODO(roasbeef): arbitration reports
 //  * types: contested, waiting for success conf, etc
 
-// NOTE: part of the `chainio.Consumer` interface.
+// Name returns the name of the chain arbitrator consumer.
 func (c *ChainArbitrator) Name() string {
 	return "ChainArbitrator"
 }
@@ -1385,6 +1386,7 @@ func (c *ChainArbitrator) loadOpenChannels() error {
 				extractStateNumHint:  lnwallet.GetStateNumHint,
 				auxLeafStore:         c.cfg.AuxLeafStore,
 				auxResolver:          c.cfg.AuxResolver,
+				auxSigner:            c.cfg.AuxSigner,
 				auxCloser:            c.cfg.AuxCloser,
 				chanCloseConfs:       c.cfg.ChannelCloseConfs,
 				notifyEarlyCoopClose: notifyEarlyClose,

@@ -2,11 +2,14 @@ package lnd
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lncfg"
+	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/tor"
 	"github.com/stretchr/testify/require"
@@ -224,6 +227,67 @@ func TestValidateConfigTrickleDelay(t *testing.T) {
 	}
 }
 
+// TestClampMaxCommitFeeRateAnchors asserts that max-commit-fee-rate-anchors
+// is capped at the fee rate ceiling, so that converting it to sat/kw can't
+// overflow.
+func TestClampMaxCommitFeeRateAnchors(t *testing.T) {
+	t.Parallel()
+
+	maxFeeRate := uint64(lncfg.MaxAllowedFeeRate)
+	defaultFeeRate := uint64(
+		lnwallet.DefaultAnchorsCommitMaxFeeRateSatPerVByte,
+	)
+
+	tests := []struct {
+		name     string
+		feeRate  uint64
+		expected uint64
+	}{
+		{
+			name:     "minimum unchanged",
+			feeRate:  1,
+			expected: 1,
+		},
+		{
+			name:     "default unchanged",
+			feeRate:  defaultFeeRate,
+			expected: defaultFeeRate,
+		},
+		{
+			name:     "maximum unchanged",
+			feeRate:  maxFeeRate,
+			expected: maxFeeRate,
+		},
+		{
+			name:     "above maximum clamped",
+			feeRate:  maxFeeRate + 1,
+			expected: maxFeeRate,
+		},
+		{
+			name:     "overflowing value clamped",
+			feeRate:  math.MaxUint64,
+			expected: maxFeeRate,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			feeRate := clampMaxCommitFeeRateAnchors(tc.feeRate)
+			require.Equal(t, tc.expected, feeRate)
+
+			// The clamped value must convert to a sat/kw fee rate
+			// within the ceiling.
+			feeRateKw := chainfee.SatPerVByte(
+				feeRate,
+			).FeePerKWeight()
+			require.Positive(t, feeRateKw)
+			require.LessOrEqual(
+				t, feeRateKw, chainfee.FeePerKwCeiling,
+			)
+		})
+	}
+}
+
 // TestValidateMaxOutgoingCltvExpiry asserts that max-cltv-expiry accepts
 // values within its supported bounds and rejects values outside them.
 func TestValidateMaxOutgoingCltvExpiry(t *testing.T) {
@@ -282,4 +346,99 @@ func TestValidateChannelPolicyTimeLockDelta(t *testing.T) {
 		cfg.MaxOutgoingCltvExpiry+1, cfg.MaxOutgoingCltvExpiry,
 	)
 	require.ErrorContains(t, err, "exceeds max-cltv-expiry")
+}
+
+// TestValidateBolt12Offers verifies that the startup check refuses BOLT 12
+// offers on a node that cannot hold their tables or deliver their messages,
+// and accepts them only in a build with the development migrations.
+func TestValidateBolt12Offers(t *testing.T) {
+	t.Parallel()
+
+	// A release build has no BOLT 12 migrations and must refuse the
+	// flag. A build with the development migrations accepts it.
+	buildErr := ""
+	if _, missing := missingMigration(bolt12Migrations); missing {
+		buildErr = "not part of this build"
+	}
+
+	tests := []struct {
+		name    string
+		modify  func(cfg *Config)
+		wantErr string
+	}{
+		{
+			name: "no onion messages",
+			modify: func(cfg *Config) {
+				cfg.ProtocolOptions.NoOnionMessagesOption = true
+			},
+			wantErr: "onion messages",
+		},
+		{
+			name: "no route blinding",
+			modify: func(cfg *Config) {
+				cfg.ProtocolOptions.NoRouteBlindingOption = true
+			},
+			wantErr: "route blinding",
+		},
+		{
+			name: "no native sql",
+			modify: func(cfg *Config) {
+				cfg.DB.UseNativeSQL = false
+			},
+			wantErr: "db.use-native-sql",
+		},
+		{
+			name: "time lock delta above the path limit",
+			modify: func(cfg *Config) {
+				cfg.Bitcoin.TimeLockDelta = math.MaxUint16 -
+					uint32(routing.BlockPadding) + 1
+			},
+			wantErr: "bitcoin.timelockdelta",
+		},
+		{
+			name:    "build migrations",
+			modify:  func(*Config) {},
+			wantErr: buildErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &Config{
+				ProtocolOptions: &lncfg.ProtocolOptions{},
+				DB:              &lncfg.DB{UseNativeSQL: true},
+				Bitcoin: &lncfg.Chain{
+					TimeLockDelta: chainreg.
+						DefaultBitcoinTimeLockDelta,
+				},
+			}
+			tc.modify(cfg)
+
+			err := validateBolt12Offers(cfg)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestMissingMigration verifies that the migration lookup finds a migration
+// that every build applies and reports one that no build has.
+func TestMissingMigration(t *testing.T) {
+	t.Parallel()
+
+	_, missing := missingMigration([]string{"000001_invoices"})
+	require.False(t, missing)
+
+	name, missing := missingMigration(
+		[]string{"000001_invoices", "999999_unknown"},
+	)
+	require.True(t, missing)
+	require.Equal(t, "999999_unknown", name)
 }

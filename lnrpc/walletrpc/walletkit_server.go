@@ -49,10 +49,43 @@ import (
 	"github.com/lightningnetwork/lnd/macaroons"
 	"github.com/lightningnetwork/lnd/sweep"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protowire"
 	"gopkg.in/macaroon-bakery.v2/bakery"
 )
 
+// noExpiryLeaseDepth reuses the wallet's no-timeout lifetime with cleanup at
+// the first confirmed spend, without adding another persisted lease policy.
+const noExpiryLeaseDepth uint32 = 1
+
 var (
+	// errLeaseSpendConfsUnsupported prevents retired request parameters
+	// from silently choosing timed leases after their fields were removed.
+	errLeaseSpendConfsUnsupported = errors.New(
+		"release_after_spend_confs and " +
+			"input_release_after_spend_confs are no longer " +
+			"supported; use no_expiry or input_lease_no_expiry",
+	)
+
+	// errLeaseLifetimeConflict gives both handlers a stable identity for
+	// no-expiry requests that also select a competing duration.
+	errLeaseLifetimeConflict = errors.New("no-expiry cannot be combined " +
+		"with a duration")
+
+	// errMissingCustomLockID keeps missing-owner rejection independent of
+	// the diagnostic wording returned to RPC clients.
+	errMissingCustomLockID = errors.New("custom lock ID required for " +
+		"no-expiry input leases")
+
+	// errZeroCustomLockID keeps zero-owner rejection identifiable when its
+	// diagnostic wording changes.
+	errZeroCustomLockID = errors.New("custom lock ID must not be all " +
+		"zeros for no-expiry input leases")
+
+	// errReservedCustomLockID gives reserved-owner rejection a stable
+	// identity distinct from missing and zero owner IDs.
+	errReservedCustomLockID = errors.New("reserved custom lock ID cannot " +
+		"be used for no-expiry input leases")
+
 	// macaroonOps are the set of capabilities that our minted macaroon (if
 	// it doesn't already exist) will have.
 	macaroonOps = []bakery.Op{
@@ -476,12 +509,22 @@ func (w *WalletKit) ListUnspent(ctx context.Context,
 // lock's expiration is returned. The expiration of the lock can be extended by
 // successive invocations of this call. Outputs can be unlocked before their
 // expiration through `ReleaseOutput`.
+// NoExpiry instead reserves the unused output without a timeout until owner
+// release or its first confirmed spend.
 //
 // If the output is not known, wtxmgr.ErrUnknownOutput is returned. If the
 // output has already been locked to a different ID, then
 // wtxmgr.ErrOutputAlreadyLocked is returned.
 func (w *WalletKit) LeaseOutput(ctx context.Context,
 	req *LeaseOutputRequest) (*LeaseOutputResponse, error) {
+
+	// Older clients still send reserved field 4 as unknown protobuf data.
+	// Fail before an unsupported policy can fall through to a timed lease.
+	if err := rejectRetiredLeaseSpendConfs(
+		req.ProtoReflect().GetUnknown(), 4,
+	); err != nil {
+		return nil, err
+	}
 
 	if len(req.Id) != 32 {
 		return nil, errors.New("id must be 32 random bytes")
@@ -511,22 +554,105 @@ func (w *WalletKit) LeaseOutput(ctx context.Context,
 		duration = time.Duration(req.ExpirationSeconds) * time.Second
 	}
 
+	// Only the explicit flag selects the wallet's depth-one no-timeout
+	// lifetime. Reject durations that imply an expiry for this mode.
+	var releaseAfterSpendConfs uint32
+	if req.NoExpiry {
+		if req.ExpirationSeconds != 0 {
+			return nil, errLeaseLifetimeConflict
+		}
+		releaseAfterSpendConfs = noExpiryLeaseDepth
+	}
+
 	// Acquire the global coin selection lock to ensure there aren't any
 	// other concurrent processes attempting to lease the same UTXO.
 	var expiration time.Time
 	err = w.cfg.CoinSelectionLocker.WithCoinSelectLock(func() error {
-		expiration, err = w.cfg.Wallet.LeaseOutput(
-			lockID, *op, duration,
-		)
+		if releaseAfterSpendConfs > 0 {
+			leaser, ok := lnwallet.ResolveOutputLeaser(w.cfg.Wallet)
+			if !ok {
+				return fmt.Errorf(
+					"lease output: %w",
+					errOutputLeaseOptionsUnsupported,
+				)
+			}
+
+			leaseOpts := lnwallet.LeaseOutputOptions{
+				ReleaseAfterSpendConfs: releaseAfterSpendConfs,
+			}
+			expiration, err = leaser.LeaseOutputWithOptions(
+				lockID, *op, duration, leaseOpts,
+			)
+		} else {
+			expiration, err = w.cfg.Wallet.LeaseOutput(
+				lockID, *op, duration,
+			)
+		}
+
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	// A same-owner renewal preserves an existing no-expiry lifetime. Read
+	// it after success so informational readback cannot prevent acquisition
+	// or extend the coin selection lock.
+	if releaseAfterSpendConfs == 0 {
+		depth, err := storedLeaseDepth(w.cfg.Wallet, lockID, *op)
+		if err != nil {
+			log.Warnf("Unable to report no-expiry policy "+
+				"for lease %v: %v", op, err)
+		} else {
+			releaseAfterSpendConfs = depth
+		}
+	}
+
 	return &LeaseOutputResponse{
 		Expiration: uint64(expiration.Unix()),
+		NoExpiry: releaseAfterSpendConfs ==
+			noExpiryLeaseDepth,
 	}, nil
+}
+
+// rejectRetiredLeaseSpendConfs checks preserved protobuf data for a removed
+// lifetime request so older clients receive an explicit migration error.
+func rejectRetiredLeaseSpendConfs(unknown []byte,
+	retiredField protowire.Number) error {
+
+	// Consume complete encoded fields using the codec's framing rules;
+	// unrelated unknown fields must not select or invalidate a lifetime.
+	for len(unknown) > 0 {
+		number, _, n := protowire.ConsumeField(unknown)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		if number == retiredField {
+			return errLeaseSpendConfsUnsupported
+		}
+		unknown = unknown[n:]
+	}
+
+	return nil
+}
+
+// storedLeaseDepth returns the wallet lifetime of an existing lease owned by
+// lockID so a renewal can acknowledge a preserved no-expiry reservation.
+func storedLeaseDepth(wallet lnwallet.WalletController, lockID wtxmgr.LockID,
+	op wire.OutPoint) (uint32, error) {
+
+	leases, err := wallet.ListLeasedOutputs()
+	if err != nil {
+		return 0, fmt.Errorf("list existing output leases: %w", err)
+	}
+
+	for _, lease := range leases {
+		if lease.Outpoint == op && lease.LockID == lockID {
+			return lease.ReleaseAfterSpendConfs, nil
+		}
+	}
+
+	return 0, nil
 }
 
 // ReleaseOutput unlocks an output, allowing it to be available for coin
@@ -1565,7 +1691,7 @@ func (w *WalletKit) ListSweeps(ctx context.Context,
 		return &ListSweepsResponse{
 			Sweeps: &ListSweepsResponse_TransactionDetails{
 				TransactionDetails: lnrpc.RPCTransactionDetails(
-					txDetails, firstIdx, lastIdx,
+					txDetails, firstIdx, lastIdx, false,
 				),
 			},
 		}, nil
@@ -1641,6 +1767,49 @@ func (w *WalletKit) LabelTransaction(ctx context.Context,
 func (w *WalletKit) FundPsbt(_ context.Context,
 	req *FundPsbtRequest) (*FundPsbtResponse, error) {
 
+	// The removed input policy still arrives under field 15 from old
+	// protobuf clients. Reject it before funding can acquire timed leases.
+	if err := rejectRetiredLeaseSpendConfs(
+		req.ProtoReflect().GetUnknown(), 15,
+	); err != nil {
+		return nil, err
+	}
+
+	// Normalize the explicit no-timeout option once so every funding mode
+	// uses the existing capability, owner checks, and acquisition rollback.
+	var releaseAfterSpendConfs uint32
+	if req.InputLeaseNoExpiry {
+		if req.LockExpirationSeconds != 0 {
+			return nil, errLeaseLifetimeConflict
+		}
+		releaseAfterSpendConfs = noExpiryLeaseDepth
+	}
+
+	var customLockID *wtxmgr.LockID
+	if len(req.CustomLockId) > 0 {
+		lockID := wtxmgr.LockID{}
+		if len(req.CustomLockId) != len(lockID) {
+			return nil, fmt.Errorf("custom lock ID must be " +
+				"exactly 32 bytes")
+		}
+
+		copy(lockID[:], req.CustomLockId)
+		customLockID = &lockID
+	}
+
+	if releaseAfterSpendConfs > 0 {
+		switch {
+		case customLockID == nil:
+			return nil, errMissingCustomLockID
+
+		case *customLockID == (wtxmgr.LockID{}):
+			return nil, errZeroCustomLockID
+
+		case *customLockID == chanfunding.LndInternalLockID:
+			return nil, errReservedCustomLockID
+		}
+	}
+
 	coinSelectionStrategy, err := lnrpc.UnmarshallCoinSelectionStrategy(
 		req.CoinSelectionStrategy, w.cfg.CoinSelectionStrategy,
 	)
@@ -1698,18 +1867,6 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 		account = req.Account
 	}
 
-	var customLockID *wtxmgr.LockID
-	if len(req.CustomLockId) > 0 {
-		lockID := wtxmgr.LockID{}
-		if len(req.CustomLockId) != len(lockID) {
-			return nil, fmt.Errorf("custom lock ID must be " +
-				"exactly 32 bytes")
-		}
-
-		copy(lockID[:], req.CustomLockId)
-		customLockID = &lockID
-	}
-
 	var customLockDuration time.Duration
 	if req.LockExpirationSeconds != 0 {
 		customLockDuration = time.Duration(req.LockExpirationSeconds) *
@@ -1736,6 +1893,7 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 			account, keyScopeFromChangeAddressType(req.ChangeType),
 			packet, minConfs, feeSatPerKW, coinSelectionStrategy,
 			customLockID, customLockDuration,
+			releaseAfterSpendConfs,
 		)
 
 	// The template is specified as a PSBT with the intention to perform
@@ -1813,12 +1971,22 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 			maxFeeRatio = req.MaxFeeRatio
 		}
 
+		// A ratio above 1.0 means the caller explicitly allows fees
+		// exceeding the funded outputs' value (legitimate for sweeps
+		// of small asset-bearing outputs). Make that auditable.
+		if maxFeeRatio > 1.0 {
+			log.Warnf("FundPsbt: caller requested max fee ratio "+
+				"%.2f, allowing fees above the total output "+
+				"value", maxFeeRatio)
+		}
+
 		// Run the actual funding process now, using the channel funding
 		// coin selection algorithm.
 		return w.fundPsbtCoinSelect(
 			account, changeIndex, packet, minConfs, changeType,
 			feeSatPerKW, coinSelectionStrategy, maxFeeRatio,
 			customLockID, customLockDuration,
+			releaseAfterSpendConfs,
 		)
 
 	// The template is specified as a RPC message. We need to create a new
@@ -1877,6 +2045,7 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 			account, keyScopeFromChangeAddressType(req.ChangeType),
 			packet, minConfs, feeSatPerKW, coinSelectionStrategy,
 			customLockID, customLockDuration,
+			releaseAfterSpendConfs,
 		)
 
 	default:
@@ -1890,7 +2059,8 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 func (w *WalletKit) fundPsbtInternalWallet(account string,
 	keyScope *waddrmgr.KeyScope, packet *psbt.Packet, minConfs int32,
 	feeSatPerKW chainfee.SatPerKWeight, strategy base.CoinSelectionStrategy,
-	customLockID *wtxmgr.LockID, customLockDuration time.Duration) (
+	customLockID *wtxmgr.LockID, customLockDuration time.Duration,
+	releaseAfterSpendConfs uint32) (
 	*FundPsbtResponse, error) {
 
 	// The RPC parsing part is now over. Several of the following operations
@@ -2006,7 +2176,7 @@ func (w *WalletKit) fundPsbtInternalWallet(account string,
 
 		response, err = w.lockAndCreateFundingResponse(
 			packet, outpoints, changeIndex, customLockID,
-			customLockDuration,
+			customLockDuration, releaseAfterSpendConfs,
 		)
 
 		return err
@@ -2026,7 +2196,8 @@ func (w *WalletKit) fundPsbtCoinSelect(account string, changeIndex int32,
 	changeType chanfunding.ChangeAddressType,
 	feeRate chainfee.SatPerKWeight, strategy base.CoinSelectionStrategy,
 	maxFeeRatio float64, customLockID *wtxmgr.LockID,
-	customLockDuration time.Duration) (*FundPsbtResponse, error) {
+	customLockDuration time.Duration, releaseAfterSpendConfs uint32) (
+	*FundPsbtResponse, error) {
 
 	// We want to make sure we don't select any inputs that are already
 	// specified in the template. To do that, we require those inputs to
@@ -2143,7 +2314,7 @@ func (w *WalletKit) fundPsbtCoinSelect(account string, changeIndex int32,
 		// We're done. Let's serialize and return the updated package.
 		return w.lockAndCreateFundingResponse(
 			packet, nil, changeIndex, customLockID,
-			customLockDuration,
+			customLockDuration, releaseAfterSpendConfs,
 		)
 	}
 
@@ -2217,7 +2388,7 @@ func (w *WalletKit) fundPsbtCoinSelect(account string, changeIndex int32,
 
 		response, err = w.lockAndCreateFundingResponse(
 			packet, addedOutpoints, changeIndex, customLockID,
-			customLockDuration,
+			customLockDuration, releaseAfterSpendConfs,
 		)
 
 		return err
@@ -2263,7 +2434,8 @@ func (w *WalletKit) assertNotAvailable(inputs []*wire.TxIn, minConfs int32,
 // response with the serialized PSBT, the change index and the locked UTXOs.
 func (w *WalletKit) lockAndCreateFundingResponse(packet *psbt.Packet,
 	newOutpoints []wire.OutPoint, changeIndex int32,
-	customLockID *wtxmgr.LockID, customLockDuration time.Duration) (
+	customLockID *wtxmgr.LockID, customLockDuration time.Duration,
+	releaseAfterSpendConfs uint32) (
 	*FundPsbtResponse, error) {
 
 	// Make sure we can properly serialize the packet. If this goes wrong
@@ -2277,12 +2449,17 @@ func (w *WalletKit) lockAndCreateFundingResponse(packet *psbt.Packet,
 
 	locks, err := lockInputs(
 		w.cfg.Wallet, newOutpoints, customLockID, customLockDuration,
+		releaseAfterSpendConfs,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("could not lock inputs: %w", err)
 	}
 
-	// Convert the lock leases to the RPC format.
+	// Newly acquired results lack the configured depth. Populate it before
+	// marshalling so FundPsbt and ListLeases share one readback path.
+	for _, lock := range locks {
+		lock.ReleaseAfterSpendConfs = releaseAfterSpendConfs
+	}
 	rpcLocks := marshallLeases(locks)
 
 	return &FundPsbtResponse{
@@ -2361,17 +2538,23 @@ func (w *WalletKit) handleChange(packet *psbt.Packet, changeIndex int32,
 	return newChangeIndex, nil
 }
 
-// marshallLeases converts the lock leases to the RPC format.
+// marshallLeases converts lease results to RPC metadata, acknowledging the
+// wallet's first-confirmed-spend lifetime through the no-expiry boolean.
 func marshallLeases(locks []*base.ListLeasedOutputResult) []*UtxoLease {
 	rpcLocks := make([]*UtxoLease, len(locks))
 	for idx, lock := range locks {
 
 		rpcLocks[idx] = &UtxoLease{
-			Id:         lock.LockID[:],
-			Outpoint:   lnrpc.MarshalOutPoint(&lock.Outpoint),
-			Expiration: uint64(lock.Expiration.Unix()),
-			PkScript:   lock.PkScript,
-			Value:      uint64(lock.Value),
+			Id: lock.LockID[:],
+			Outpoint: lnrpc.MarshalOutPoint(
+				&lock.Outpoint,
+			),
+			Expiration:           uint64(lock.Expiration.Unix()),
+			PkScript:             lock.PkScript,
+			Value:                uint64(lock.Value),
+			ConfirmedSpendHeight: lock.ConfirmedSpendHeight,
+			NoExpiry: lock.ReleaseAfterSpendConfs ==
+				noExpiryLeaseDepth,
 		}
 	}
 

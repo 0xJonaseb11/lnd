@@ -398,6 +398,10 @@ func executeRemoteSignerTestCase(ht *lntest.HarnessTest,
 		_, watchOnly, carol = prepareInboundRemoteSignerTest(ht, tc)
 	}
 
+	// Stop the watch-only node before harness cleanup can stop its signer
+	// and remove the credentials used by the remote signer health check.
+	defer ht.Shutdown(watchOnly)
+
 	tc.fn(ht, watchOnly, carol)
 }
 
@@ -612,9 +616,12 @@ func psbtTestCase(ht *lntest.HarnessTest,
 		randomSeed: true,
 		isOutbound: isOutbound,
 		fn: func(tt *lntest.HarnessTest, wo, carol *node.HarnessNode) {
+			// Fund the wallet reserve required by the two anchor
+			// channels.
+			tt.FundCoins(50_000, carol)
 			runPsbtChanFundingWithNodes(
 				tt, carol, wo, false,
-				lnrpc.CommitmentType_LEGACY,
+				lnrpc.CommitmentType_ANCHORS,
 			)
 			runSignPsbtSegWitV0P2WKH(tt, wo)
 			runSignPsbtSegWitV1KeySpendBip86(tt, wo)
@@ -725,12 +732,18 @@ func testOutboundRSMacaroonEnforcement(ht *lntest.HarnessTest) {
 	remoteSignerHost := fmt.Sprintf(
 		"localhost:%d", port.NextAvailablePort(),
 	)
+
+	// The watch-only node starts waiting for the signer to connect after it
+	// has written its macaroons. Before the signer connects, this test
+	// still has to open a stream with the invoice macaroon and start the
+	// signer node, which can take a while on slow CI runners and remote
+	// database backends. Give the signer the default timeout to connect.
 	watchOnlyArgs := []string{
 		"--remotesigner.enable",
 		"--remotesigner.experimentalallowinboundconnection",
 		fmt.Sprintf("--remotesigner.experimentalrpclisten=%s",
 			remoteSignerHost),
-		"--remotesigner.timeout=15s",
+		fmt.Sprintf("--remotesigner.timeout=%v", wait.DefaultTimeout),
 		"--remotesigner.experimentalrequesttimeout=15s",
 	}
 
@@ -750,9 +763,11 @@ func testOutboundRSMacaroonEnforcement(ht *lntest.HarnessTest) {
 	// The watch-only node writes its non-admin macaroons during startup,
 	// before it fully transitions to the ready state. Wait for the invoice
 	// macaroon to exist before we try to use it below, otherwise this test
-	// can race that file creation on slower CI runners.
+	// can race that file creation on slower CI runners. Opening the
+	// database can take a while on remote backends, so use the default
+	// timeout.
 	_, err := watchOnly.ReadMacaroon(
-		watchOnly.Cfg.InvoiceMacPath, 15*time.Second,
+		watchOnly.Cfg.InvoiceMacPath, wait.DefaultTimeout,
 	)
 	require.NoError(ht, err)
 
@@ -813,6 +828,13 @@ func testOutboundRSMacaroonEnforcement(ht *lntest.HarnessTest) {
 	// up properly.
 	err = <-startChan
 	require.NoError(ht, err, "Shouldn't error on watch-only node startup")
+
+	// The watch-only node stays connected to the signer and its health
+	// check pings the signer through credentials that live in the signer's
+	// temporary directory. Stop the watch-only node before harness cleanup
+	// can remove the signer, so the shutdown cannot be read as the remote
+	// signer health check failing (exit code 14).
+	defer ht.Shutdown(watchOnly)
 }
 
 // deriveCustomScopeAccounts derives the first 255 default accounts of the

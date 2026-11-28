@@ -103,6 +103,31 @@ var (
 	// ErrBrokenTaggedField is returned when the last tagged field is
 	// incorrectly formatted and doesn't have enough bytes to be read.
 	ErrBrokenTaggedField = errors.New("last tagged field is broken")
+
+	// ErrDuplicatePaymentHash is returned when an invoice contains more
+	// than one payment hash field.
+	ErrDuplicatePaymentHash = errors.New(
+		"invoice contains multiple payment hashes",
+	)
+
+	// ErrDuplicatePaymentAddr is returned when an invoice contains more
+	// than one payment address (`s`) field.
+	ErrDuplicatePaymentAddr = errors.New(
+		"invoice contains multiple payment addresses",
+	)
+
+	// ErrInvalidFixedFieldLength is returned when one of the fixed length
+	// tagged fields (p, h, s, n) has a data length other than the one
+	// BOLT 11 specifies for it.
+	ErrInvalidFixedFieldLength = errors.New(
+		"invalid data length for fixed length field",
+	)
+
+	// ErrHighSSignature is returned when an invoice carrying an explicit
+	// destination (`n` field) has a signature that isn't in low-S form.
+	ErrHighSSignature = errors.New(
+		"invoice signature is not in low-S form",
+	)
 )
 
 // MessageSigner is passed to the Encode method to provide a signature
@@ -339,7 +364,7 @@ func NewInvoice(net *chaincfg.Params, paymentHash [32]byte,
 		)
 	}
 
-	if err := validateInvoice(invoice); err != nil {
+	if err := validateInvoiceForWrite(invoice); err != nil {
 		return nil, err
 	}
 
@@ -368,8 +393,29 @@ func (invoice *Invoice) MinFinalCLTVExpiry() uint64 {
 	return DefaultAssumedFinalCLTVDelta
 }
 
-// validateInvoice does a sanity check of the provided Invoice, making sure it
-// has all the necessary fields set for it to be considered valid by BOLT-0011.
+func validateInvoiceForWrite(invoice *Invoice) error {
+	if invoice.Description != nil {
+		err := lnwire.ValidateBoltTextForWrite(
+			[]byte(*invoice.Description),
+		)
+		if err != nil {
+			return invoiceDescriptionError(err)
+		}
+	}
+
+	return validateInvoice(invoice)
+}
+
+// invoiceDescriptionError adds field context to a BOLT text validation error.
+func invoiceDescriptionError(err error) error {
+	if errors.Is(err, lnwire.ErrInvalidBoltTextUTF8) {
+		return ErrInvalidUTF8Description
+	}
+
+	return fmt.Errorf("description contains a %w", err)
+}
+
+// validateInvoice checks that the invoice has the fields required by BOLT 11.
 func validateInvoice(invoice *Invoice) error {
 	// The net must be set.
 	if invoice.Net == nil {

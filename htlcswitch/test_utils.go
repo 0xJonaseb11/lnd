@@ -385,7 +385,7 @@ func createTestChannel(t *testing.T, alicePrivKey, bobPrivKey []byte,
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := channelBob.InitNextRevocation(aliceNextRevoke); err != nil {
+	if err := channelBob.InitNextRevocation(*aliceNextRevoke); err != nil {
 		return nil, nil, err
 	}
 
@@ -393,7 +393,7 @@ func createTestChannel(t *testing.T, alicePrivKey, bobPrivKey []byte,
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := channelAlice.InitNextRevocation(bobNextRevoke); err != nil {
+	if err := channelAlice.InitNextRevocation(*bobNextRevoke); err != nil {
 		return nil, nil, err
 	}
 
@@ -1170,26 +1170,28 @@ func (h *hopNetwork) createChannelLink(server, peer *mockServer,
 			UpdateContractSignals: func(*contractcourt.ContractSignals) error {
 				return nil
 			},
-			NotifyContractUpdate:       notifyContractUpdate,
-			ChainEvents:                &contractcourt.ChainEventSubscription{},
-			SyncStates:                 true,
-			BatchSize:                  10,
-			BatchTicker:                ticker.NewForce(testBatchTimeout),
-			FwdPkgGCTicker:             ticker.NewForce(fwdPkgTimeout),
-			PendingCommitTicker:        ticker.New(2 * time.Minute),
-			MinUpdateTimeout:           minFeeUpdateTimeout,
-			MaxUpdateTimeout:           maxFeeUpdateTimeout,
-			OnChannelFailure:           func(lnwire.ChannelID, lnwire.ShortChannelID, LinkFailureError) {},
-			OutgoingCltvRejectDelta:    3,
-			MaxOutgoingCltvExpiry:      DefaultMaxOutgoingCltvExpiry,
-			MaxFeeAllocation:           DefaultMaxLinkFeeAllocation,
-			MaxAnchorsCommitFeeRate:    chainfee.SatPerKVByte(10 * 1000).FeePerKWeight(),
-			NotifyActiveLink:           func(wire.OutPoint) {},
-			NotifyActiveChannel:        func(wire.OutPoint) {},
-			NotifyInactiveChannel:      func(wire.OutPoint) {},
-			NotifyInactiveLinkEvent:    func(wire.OutPoint) {},
-			NotifyChannelUpdate:        func(*chanstate.OpenChannel) {},
-			HtlcNotifier:               server.htlcSwitch.cfg.HtlcNotifier,
+			NotifyContractUpdate:    notifyContractUpdate,
+			ChainEvents:             &contractcourt.ChainEventSubscription{},
+			SyncStates:              true,
+			BatchSize:               10,
+			BatchTicker:             ticker.NewForce(testBatchTimeout),
+			FwdPkgGCTicker:          ticker.NewForce(fwdPkgTimeout),
+			PendingCommitTicker:     ticker.New(2 * time.Minute),
+			MinUpdateTimeout:        minFeeUpdateTimeout,
+			MaxUpdateTimeout:        maxFeeUpdateTimeout,
+			OnChannelFailure:        func(lnwire.ChannelID, lnwire.ShortChannelID, LinkFailureError) {},
+			OutgoingCltvRejectDelta: 3,
+			MaxOutgoingCltvExpiry:   DefaultMaxOutgoingCltvExpiry,
+			MaxFeeAllocation:        DefaultMaxLinkFeeAllocation,
+			MaxAnchorsCommitFeeRate: chainfee.SatPerKVByte(10 * 1000).FeePerKWeight(),
+			NotifyActiveLink:        func(wire.OutPoint) {},
+			NotifyActiveChannel:     func(wire.OutPoint) {},
+			NotifyInactiveChannel:   func(wire.OutPoint) {},
+			NotifyInactiveLinkEvent: func(wire.OutPoint) {},
+			NotifyChannelUpdate:     func(*chanstate.OpenChannel) {},
+			HtlcNotifier: server.registry.htlcNotifier(
+				server.htlcSwitch.cfg.HtlcNotifier,
+			),
 			GetAliases:                 getAliases,
 			ShouldFwdExpAccountability: func() bool { return true },
 		},

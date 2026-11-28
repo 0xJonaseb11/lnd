@@ -2,6 +2,7 @@ package peer
 
 import (
 	"bytes"
+	"context"
 	crand "crypto/rand"
 	"encoding/binary"
 	"io"
@@ -339,6 +340,7 @@ func createTestPeerWithChannel(t *testing.T, updateChan func(a,
 	chanID := lnwire.NewChanIDFromOutPoint(channelAlice.ChannelPoint())
 	alicePeer.activeChannels.Store(chanID, channelAlice)
 
+	alicePeer.linkFailures.Start()
 	alicePeer.cg.WgAdd(1)
 	go alicePeer.channelManager()
 
@@ -348,6 +350,7 @@ func createTestPeerWithChannel(t *testing.T, updateChan func(a,
 		notifier:   notifier,
 		publishTx:  publishTx,
 		mockSwitch: mockSwitch,
+		privKey:    aliceKeyPriv,
 		mockConn:   params.mockConn,
 	}, nil
 }
@@ -355,7 +358,8 @@ func createTestPeerWithChannel(t *testing.T, updateChan func(a,
 // mockMessageSwitch is a mock implementation of the messageSwitch interface
 // used for testing without relying on a *htlcswitch.Switch in unit tests.
 type mockMessageSwitch struct {
-	links []htlcswitch.ChannelUpdateHandler
+	links        []htlcswitch.ChannelUpdateHandler
+	removedLinks chan lnwire.ChannelID
 }
 
 // BestHeight currently returns a dummy value.
@@ -369,7 +373,14 @@ func (m *mockMessageSwitch) CircuitModifier() htlcswitch.CircuitModifier {
 }
 
 // RemoveLink currently does nothing.
-func (m *mockMessageSwitch) RemoveLink(cid lnwire.ChannelID) {}
+func (m *mockMessageSwitch) RemoveLink(cid lnwire.ChannelID) {
+	if m.removedLinks != nil {
+		select {
+		case m.removedLinks <- cid:
+		default:
+		}
+	}
+}
 
 // CreateAndAddLink currently returns a dummy value.
 func (m *mockMessageSwitch) CreateAndAddLink(cfg htlcswitch.ChannelLinkConfig,
@@ -423,6 +434,11 @@ func (m *mockUpdateHandler) HandleChannelUpdate(msg lnwire.Message) {}
 
 // ChanID returns the mockUpdateHandler's cid.
 func (m *mockUpdateHandler) ChanID() lnwire.ChannelID { return m.cid }
+
+// ShortChanID returns the mockUpdateHandler's cid.
+func (m *mockUpdateHandler) ShortChanID() lnwire.ShortChannelID {
+	return lnwire.NewShortChanIDFromInt(0)
+}
 
 // Bandwidth currently returns a dummy value.
 func (m *mockUpdateHandler) Bandwidth() lnwire.MilliSatoshi { return 0 }
@@ -485,21 +501,33 @@ func (m *mockUpdateHandler) IsFlushing(dir htlcswitch.LinkDirection) bool {
 	return false
 }
 
-func (m *mockUpdateHandler) OnFlushedOnce(hook func()) {
+func (m *mockUpdateHandler) OnFlushedOnce(
+	ctx context.Context, hook func(),
+) error {
+	// Forward the hook to the tracking channel when it is configured.
 	if m.flushHooks != nil {
-		m.flushHooks <- hook
-
-		return
+		select {
+		case m.flushHooks <- hook:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	hook()
-}
-func (m *mockUpdateHandler) OnCommitOnce(
-	_ htlcswitch.LinkDirection, hook func(),
-) {
 
-	hook()
+	return nil
 }
+
+func (m *mockUpdateHandler) OnCommitOnce(
+	_ context.Context, _ htlcswitch.LinkDirection, hook func(),
+) error {
+	// The commit hook fires immediately for the mock.
+	hook()
+
+	return nil
+}
+
 func (m *mockUpdateHandler) InitStfu() <-chan fn.Result[lntypes.ChannelParty] {
 	// TODO(proofofkeags): Implement
 	c := make(chan fn.Result[lntypes.ChannelParty], 1)

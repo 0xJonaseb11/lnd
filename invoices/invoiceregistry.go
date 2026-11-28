@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,6 +80,14 @@ type RegistryConfig struct {
 	// HtlcInterceptor is an interface that allows the invoice registry to
 	// let clients intercept invoices before they are settled.
 	HtlcInterceptor HtlcInterceptor
+
+	// FinalHtlcSource supplies final outcomes for ordinary invoices after
+	// their preimages were released, including missed live notifications.
+	FinalHtlcSource FinalHtlcSource
+
+	// SettleReconcileInterval retries pending outcome discovery. Zero
+	// uses DefaultSettleReconcileInterval, and idle passes skip scans.
+	SettleReconcileInterval time.Duration
 }
 
 // htlcReleaseEvent describes an htlc auto-release event. It is used to release
@@ -154,6 +163,10 @@ type InvoiceRegistry struct {
 
 	expiryWatcher *InvoiceExpiryWatcher
 
+	// pendingSettles maps ordinary pending circuits to their invoice hash.
+	// The registry lock protects it through preimage release/finalization.
+	pendingSettles map[CircuitKey]lntypes.Hash
+
 	wg   sync.WaitGroup
 	quit chan struct{}
 }
@@ -181,16 +194,27 @@ func NewRegistry(idb InvoiceDB, expiryWatcher *InvoiceExpiryWatcher,
 		cfg:                 cfg,
 		htlcAutoReleaseChan: make(chan *htlcReleaseEvent),
 		expiryWatcher:       expiryWatcher,
+		pendingSettles:      make(map[CircuitKey]lntypes.Hash),
 		quit:                make(chan struct{}),
 	}
 }
 
 // scanInvoicesOnStart will scan all invoices on start and add active invoices
 // to the invoice expiry watcher while also attempting to delete all canceled
-// invoices.
+// invoices. It also restores ordinary HTLCs awaiting their final outcomes.
 func (i *InvoiceRegistry) scanInvoicesOnStart(ctx context.Context) error {
 	pendingInvoices, err := i.idb.FetchPendingInvoices(ctx)
 	if err != nil {
+		return err
+	}
+
+	// Parent state alone misses duplicate payments whose invoice was
+	// already settled before a later HTLC awaited its final outcome.
+	pendingSettle, err := i.idb.FetchPendingSettleInvoices(ctx)
+	if err != nil {
+		return err
+	}
+	if err := i.startSettleFinalizer(ctx, pendingSettle); err != nil {
 		return err
 	}
 
@@ -324,7 +348,8 @@ func (i *InvoiceRegistry) invoiceEventLoop() {
 			// invoice subscribers of cancel and accept events.
 			state := event.invoice.State
 			if state != ContractCanceled &&
-				state != ContractAccepted {
+				state != ContractAccepted &&
+				state != ContractPendingSettle {
 
 				i.dispatchToClients(event)
 			}
@@ -389,8 +414,23 @@ func (i *InvoiceRegistry) dispatchToSingleClients(event *invoiceEvent) {
 func (i *InvoiceRegistry) dispatchToClients(event *invoiceEvent) {
 	invoice := event.invoice
 
+	// A BOLT 12 invoice has no database row and so no add index. Its
+	// event skips the add index checks and must not move the add index of
+	// a client back to zero, which would replay later events.
+	unindexedBolt12 := invoice.IsBolt12 && invoice.AddIndex == 0
+
 	clients := i.copyClients()
 	for clientID, client := range clients {
+		// We won't deliver any events until the backlog has been
+		// processed. This must come before the index checks below, as
+		// the backlog advances the indices of the client to those it
+		// delivered.
+		select {
+		case <-client.backlogDelivered:
+		case <-i.quit:
+			return
+		}
+
 		// Before we dispatch this event, we'll check
 		// to ensure that this client hasn't already
 		// received this notification in order to
@@ -399,6 +439,8 @@ func (i *InvoiceRegistry) dispatchToClients(event *invoiceEvent) {
 		// TODO(joostjager): Refactor switches.
 		state := event.invoice.State
 		switch {
+		case unindexedBolt12:
+
 		// If we've already sent this settle event to
 		// the client, then we can skip this.
 		case state == ContractSettled &&
@@ -433,14 +475,6 @@ func (i *InvoiceRegistry) dispatchToClients(event *invoiceEvent) {
 				invoice.SettleIndex)
 		}
 
-		select {
-		case <-client.backlogDelivered:
-			// We won't deliver any events until the backlog has
-			// been processed.
-		case <-i.quit:
-			return
-		}
-
 		err := client.notify(&invoiceEvent{
 			invoice: invoice,
 			setID:   event.setID,
@@ -456,6 +490,8 @@ func (i *InvoiceRegistry) dispatchToClients(event *invoiceEvent) {
 		// event is added while we're catching up a new client.
 		invState := event.invoice.State
 		switch {
+		case unindexedBolt12:
+
 		case invState == ContractSettled:
 			client.settleIndex = invoice.SettleIndex
 
@@ -501,6 +537,31 @@ func (i *InvoiceRegistry) deliverBacklogEvents(ctx context.Context,
 
 	log.Debugf("Delivering %d added invoices and %d settled invoices "+
 		"for client %v", len(addEvents), len(settleEvents), client.id)
+
+	// A live event for an invoice that is part of the backlog may already
+	// be waiting for the backlog to finish, as the client is registered
+	// before the database is read. Advance the indices of the client to
+	// the last events we deliver, so that dispatchToClients skips those
+	// events instead of delivering them a second time. The indices are
+	// only read by the dispatcher once backlogDelivered is closed. The
+	// backlog of added invoices holds invoices in any state, but only
+	// open and settled ones are forwarded to the client. We don't advance
+	// past the others, so that a live add event for them is still
+	// delivered.
+	for _, addEvent := range addEvents {
+		if addEvent.State != ContractOpen &&
+			addEvent.State != ContractSettled {
+
+			continue
+		}
+
+		client.addIndex = max(client.addIndex, addEvent.AddIndex)
+	}
+	for _, settleEvent := range settleEvents {
+		client.settleIndex = max(
+			client.settleIndex, settleEvent.SettleIndex,
+		)
+	}
 
 	// If we have any to deliver, then we'll append them to the end of the
 	// notification queue in order to catch up the client before delivering
@@ -631,6 +692,48 @@ func (i *InvoiceRegistry) LookupInvoiceByRef(ctx context.Context,
 	ref InvoiceRef) (Invoice, error) {
 
 	return i.idb.LookupInvoice(ctx, ref)
+}
+
+// LookupAMPHtlcPreimage returns the child preimage of a settled AMP HTLC that
+// pays to the given hash within the given set. Unlike NotifyExitHopHtlc, this
+// is a pure read without any side effects on the invoice. False is returned
+// if no matching settled HTLC is found.
+func (i *InvoiceRegistry) LookupAMPHtlcPreimage(ctx context.Context,
+	setID [32]byte, hash lntypes.Hash) (lntypes.Preimage, bool, error) {
+
+	invoice, err := i.idb.LookupInvoice(
+		ctx, InvoiceRefBySetIDFiltered(setID),
+	)
+	switch {
+	case errors.Is(err, ErrInvoiceNotFound) ||
+		errors.Is(err, ErrNoInvoicesCreated):
+
+		return lntypes.Preimage{}, false, nil
+
+	case err != nil:
+		return lntypes.Preimage{}, false, err
+	}
+
+	settled := invoice.HTLCSet(&setID, HtlcStateSettled)
+	for _, htlc := range settled {
+		if htlc.AMP == nil || htlc.AMP.Hash != hash {
+			continue
+		}
+
+		if htlc.AMP.Preimage == nil {
+			return lntypes.Preimage{}, false, ErrHTLCPreimageMissing
+		}
+
+		preimage := *htlc.AMP.Preimage
+		if !preimage.Matches(hash) {
+			return lntypes.Preimage{}, false,
+				ErrHTLCPreimageMismatch
+		}
+
+		return preimage, true, nil
+	}
+
+	return lntypes.Preimage{}, false, nil
 }
 
 // startHtlcTimer starts a new timer via the invoice registry main loop that
@@ -897,6 +1000,34 @@ func (i *InvoiceRegistry) processAMP(ctx invoiceUpdateCtx) error {
 	}
 }
 
+// isReplayedHtlc returns true if the HTLC is already recorded on the invoice
+// it pays to. For AMP HTLCs, only the HTLC set of the payment's set ID is
+// loaded.
+func (i *InvoiceRegistry) isReplayedHtlc(ctx *invoiceUpdateCtx) (bool,
+	error) {
+
+	ref := ctx.invoiceRef()
+	if setID := ctx.setID(); setID != nil {
+		ref = InvoiceRefBySetIDFiltered(*setID)
+	}
+
+	invoice, err := i.idb.LookupInvoice(context.Background(), ref)
+	switch {
+	case errors.Is(err, ErrInvoiceNotFound) ||
+		errors.Is(err, ErrNoInvoicesCreated) ||
+		errors.Is(err, ErrInvRefEquivocation):
+
+		return false, nil
+
+	case err != nil:
+		return false, err
+	}
+
+	_, ok := invoice.Htlcs[ctx.circuitKey]
+
+	return ok, nil
+}
+
 // NotifyExitHopHtlc attempts to mark an invoice as settled. The return value
 // describes how the htlc should be resolved.
 //
@@ -936,7 +1067,28 @@ func (i *InvoiceRegistry) NotifyExitHopHtlc(rHash lntypes.Hash,
 		totalAmtMsat:         payload.TotalAmtMsat(),
 	}
 
+	// Only spontaneous AMP and keysend processing needs replay detection
+	// before taking the registry lock. Its expiry checks apply to new HTLCs
+	// and could otherwise fail a recorded replay near expiry. Ordinary
+	// invoice payments skip this early lookup and use the existing replay
+	// check in notifyExitHopHtlcLocked below.
+	_, isKeysend := ctx.customRecords[record.KeySendType]
+	checkReplay := i.cfg.AcceptAMP && ctx.amp != nil ||
+		i.cfg.AcceptKeySend && ctx.amp == nil && isKeysend
+
+	var replayed bool
+	if checkReplay {
+		var err error
+		replayed, err = i.isReplayedHtlc(&ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	switch {
+	// Replays are handled by the locked notify logic below.
+	case replayed:
+
 	// If we are accepting spontaneous AMP payments and this payload
 	// contains an AMP record, create an AMP invoice that will be settled
 	// below.
@@ -1024,12 +1176,8 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 
 	invoiceRef := ctx.invoiceRef()
 
-	// This setID is only set for AMP HTLCs, so it can be nil and it is
-	// also expected to be nil for non-AMP HTLCs.
-	setID := (*SetID)(ctx.setID())
-
-	// We need to look up the current state of the invoice in order to send
-	// the previously accepted/settled HTLCs to the interceptor.
+	// Look up the current invoice state to detect replays and provide
+	// existing HTLCs to the interceptor.
 	existingInvoice, err := i.idb.LookupInvoice(
 		context.Background(), invoiceRef,
 	)
@@ -1049,164 +1197,167 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 		), nil, nil
 
 	case err != nil:
-		ctx.log(err.Error())
+		ctx.log(fmt.Sprintf("unable to look up invoice: %v", err))
 		return nil, nil, err
 	}
 
-	var cancelSet bool
-
-	// Provide the invoice to the settlement interceptor to allow
-	// the interceptor's client an opportunity to manipulate the
-	// settlement process.
-	err = i.cfg.HtlcInterceptor.Intercept(HtlcModifyRequest{
-		WireCustomRecords:  ctx.wireCustomRecords,
-		ExitHtlcCircuitKey: ctx.circuitKey,
-		ExitHtlcAmt:        ctx.amtPaid,
-		ExitHtlcExpiry:     ctx.expiry,
-		CurrentHeight:      uint32(ctx.currentHeight),
-		Invoice:            existingInvoice,
-	}, func(resp HtlcModifyResponse) {
-		log.Debugf("Received invoice HTLC interceptor response: %v",
-			resp)
-
-		if resp.AmountPaid != 0 {
-			ctx.amtPaid = resp.AmountPaid
-		}
-
-		cancelSet = resp.CancelSet
-	})
-	if err != nil {
-		err := fmt.Errorf("error during invoice HTLC interception: %w",
-			err)
-		ctx.log(err.Error())
-
-		return nil, nil, err
-	}
-
-	// We'll attempt to settle an invoice matching this rHash on disk (if
-	// one exists). The callback will update the invoice state and/or htlcs.
-	var (
-		resolution        HtlcResolution
-		updateSubscribers bool
+	// Resolve known replays before invoking the interceptor. An interceptor
+	// failure must not change an HTLC's recorded outcome.
+	isReplayed, replayResolution, err := resolveReplayedHtlc(
+		ctx, &existingInvoice,
 	)
-	callback := func(inv *Invoice) (*InvoiceUpdateDesc, error) {
-		// First check if this is a replayed htlc and resolve it
-		// according to its current state. We cannot decide differently
-		// once the HTLC has already been processed before.
-		isReplayed, res, err := resolveReplayedHtlc(ctx, inv)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	resolution := replayResolution
+	invoice := &existingInvoice
+	var updateSubscribers bool
+	if !isReplayed {
+		setID := (*SetID)(ctx.setID())
+		var cancelSet bool
+
+		// Let the settlement interceptor's client manipulate the
+		// settlement process.
+		err = i.cfg.HtlcInterceptor.Intercept(HtlcModifyRequest{
+			WireCustomRecords:  ctx.wireCustomRecords,
+			ExitHtlcCircuitKey: ctx.circuitKey,
+			ExitHtlcAmt:        ctx.amtPaid,
+			ExitHtlcExpiry:     ctx.expiry,
+			CurrentHeight:      uint32(ctx.currentHeight),
+			Invoice:            existingInvoice,
+		}, func(resp HtlcModifyResponse) {
+			log.Debugf("Received invoice HTLC interceptor "+
+				"response: %v", resp)
+
+			if resp.AmountPaid != 0 {
+				ctx.amtPaid = resp.AmountPaid
+			}
+
+			cancelSet = resp.CancelSet
+		})
 		if err != nil {
-			return nil, err
+			log.Errorf("Invoice HTLC interceptor failed for "+
+				"invoice %v, circuit %v: %v", invoiceRef,
+				ctx.circuitKey, err)
+
+			return ctx.failRes(
+				ResultInvoiceInterceptorError,
+			), nil, nil
 		}
-		if isReplayed {
-			resolution = res
-			return nil, nil
-		}
 
-		// In case the HTLC interceptor cancels the HTLC set, we do NOT
-		// cancel the invoice however we cancel the complete HTLC set.
-		if cancelSet {
-			// If the invoice is not open, something is wrong, we
-			// fail just the HTLC with the specific error.
-			if inv.State != ContractOpen {
-				log.Errorf("Invoice state (%v) is not OPEN, "+
-					"cancelling HTLC set not allowed by "+
-					"external source", inv.State)
-
-				resolution = NewFailResolution(
-					ctx.circuitKey, ctx.currentHeight,
-					ResultInvoiceNotOpen,
-				)
-
+		callback := func(inv *Invoice) (*InvoiceUpdateDesc, error) {
+			// Recheck for a replay inside the atomic update. We
+			// cannot change an already-processed HTLC's outcome.
+			isReplayed, res, err := resolveReplayedHtlc(ctx, inv)
+			if err != nil {
+				return nil, err
+			}
+			if isReplayed {
+				resolution = res
 				return nil, nil
 			}
 
-			// The error `ExternalValidationFailed` error
-			// information will be packed in the
-			// `FailIncorrectDetails` msg when sending the msg to
-			// the peer. Error codes are defined by the BOLT 04
-			// specification. The error text can be arbitrary
-			// therefore we return a custom error msg.
-			resolution = NewFailResolution(
-				ctx.circuitKey, ctx.currentHeight,
-				ExternalValidationFailed,
-			)
+			// The interceptor can cancel the HTLC set while leaving
+			// the invoice open.
+			if cancelSet {
+				// If the invoice is not open, fail this HTLC.
+				if inv.State != ContractOpen {
+					log.Errorf("Invoice state (%v) is not "+
+						"OPEN, cancelling HTLC set "+
+						"not allowed by external "+
+						"source", inv.State)
 
-			// We cancel all HTLCs which are in the accepted state.
-			//
-			// NOTE: The current HTLC is not included because it
-			// was never accepted in the first place.
-			htlcs := inv.HTLCSet(ctx.setID(), HtlcStateAccepted)
-			htlcKeys := fn.KeySet[CircuitKey](htlcs)
+					resolution = NewFailResolution(
+						ctx.circuitKey,
+						ctx.currentHeight,
+						ResultInvoiceNotOpen,
+					)
 
-			// The external source did cancel the htlc set, so we
-			// cancel all HTLCs in the set. We however keep the
-			// invoice in the open state.
-			//
-			// NOTE: The invoice event loop will still call the
-			// `cancelSingleHTLC` method for MPP payments, however
-			// because the HTLCs are already cancled back it will be
-			// a NOOP.
-			update := &InvoiceUpdateDesc{
-				UpdateType:  CancelHTLCsUpdate,
-				CancelHtlcs: htlcKeys,
-				SetID:       setID,
+					return nil, nil
+				}
+
+				// Pack `ExternalValidationFailed` in
+				// `FailIncorrectDetails`. BOLT 04 defines the
+				// codes but allows arbitrary text. Return a
+				// custom message.
+				resolution = NewFailResolution(
+					ctx.circuitKey, ctx.currentHeight,
+					ExternalValidationFailed,
+				)
+
+				// Cancel all accepted HTLCs.
+				//
+				// NOTE: The current HTLC is excluded because it
+				// was never accepted.
+				htlcs := inv.HTLCSet(
+					ctx.setID(), HtlcStateAccepted,
+				)
+				htlcKeys := fn.KeySet[CircuitKey](htlcs)
+
+				// Cancel the set, but keep the invoice open.
+				//
+				// NOTE: The invoice event loop will still call
+				// `cancelSingleHTLC` for MPP payments. They are
+				// already canceled, so it will be a NOOP.
+				update := &InvoiceUpdateDesc{
+					UpdateType:  CancelHTLCsUpdate,
+					CancelHtlcs: htlcKeys,
+					SetID:       setID,
+				}
+
+				return update, nil
 			}
 
-			return update, nil
+			updateDesc, res, err := updateInvoice(ctx, inv)
+			if err != nil {
+				return nil, err
+			}
+
+			// Set the outer resolution after a successful update.
+			resolution = res
+
+			// Only send an update if the invoice state was changed.
+			updateSubscribers = updateDesc != nil &&
+				updateDesc.State != nil
+
+			return updateDesc, nil
 		}
 
-		updateDesc, res, err := updateInvoice(ctx, inv)
-		if err != nil {
-			return nil, err
+		invoice, err = i.idb.UpdateInvoice(
+			context.Background(), invoiceRef, setID, callback,
+		)
+
+		var duplicateSetIDErr ErrDuplicateSetID
+		if errors.As(err, &duplicateSetIDErr) {
+			return ctx.failRes(ResultInvoiceNotFound), nil, nil
 		}
 
-		// Set resolution in outer scope only after successful update.
-		resolution = res
+		switch {
+		case errors.Is(err, ErrInvoiceNotFound):
+			return ctx.failRes(ResultInvoiceNotFound), nil, nil
 
-		// Only send an update if the invoice state was changed.
-		updateSubscribers = updateDesc != nil &&
-			updateDesc.State != nil
+		case errors.Is(err, ErrInvRefEquivocation):
+			return ctx.failRes(ResultInvoiceNotFound), nil, nil
 
-		return updateDesc, nil
-	}
+		case err == nil:
 
-	invoice, err := i.idb.UpdateInvoice(
-		context.Background(), invoiceRef, setID, callback,
-	)
-
-	var duplicateSetIDErr ErrDuplicateSetID
-	if errors.As(err, &duplicateSetIDErr) {
-		return NewFailResolution(
-			ctx.circuitKey, ctx.currentHeight,
-			ResultInvoiceNotFound,
-		), nil, nil
-	}
-
-	switch {
-	case errors.Is(err, ErrInvoiceNotFound):
-		// If the invoice was not found, return a failure resolution
-		// with an invoice not found result.
-		return NewFailResolution(
-			ctx.circuitKey, ctx.currentHeight,
-			ResultInvoiceNotFound,
-		), nil, nil
-
-	case errors.Is(err, ErrInvRefEquivocation):
-		return NewFailResolution(
-			ctx.circuitKey, ctx.currentHeight,
-			ResultInvoiceNotFound,
-		), nil, nil
-
-	case err == nil:
-
-	default:
-		ctx.log(err.Error())
-		return nil, nil, err
+		default:
+			ctx.log(err.Error())
+			return nil, nil, err
+		}
 	}
 
 	var invoiceToExpire invoiceExpiry
 
 	log.Tracef("Settlement resolution: %T %v", resolution, resolution)
+
+	// Wait for the final outcome of all htlcs we released the preimage
+	// for. We hold the registry lock until the links learn the
+	// resolutions below, so no outcome can arrive before this.
+	if _, ok := resolution.(*HtlcSettleResolution); ok {
+		i.trackPendingSettles(ctx.hash, invoice)
+	}
 
 	switch res := resolution.(type) {
 	case *HtlcFailResolution:
@@ -1251,11 +1402,13 @@ func (i *InvoiceRegistry) notifyExitHopHtlcLocked(
 			"outcome: %v, at accept height: %v",
 			res.Outcome, res.AcceptHeight))
 
-		// Also settle any previously accepted htlcs. If a htlc is
-		// marked as settled, we should follow now and settle the htlc
-		// with our peer.
+		// Also settle any previously accepted htlcs. If we released
+		// the preimage of an htlc, we should follow now and settle the
+		// htlc with our peer.
 		setID := ctx.setID()
-		settledHtlcSet := invoice.HTLCSet(setID, HtlcStateSettled)
+		settledHtlcSet := invoice.HTLCSet(setID, HtlcStatePendingSettle)
+		finalHtlcSet := invoice.HTLCSet(setID, HtlcStateSettled)
+		maps.Copy(settledHtlcSet, finalHtlcSet)
 		for key, htlc := range settledHtlcSet {
 			preimage := res.Preimage
 			if htlc.AMP != nil && htlc.AMP.Preimage != nil {
@@ -1375,14 +1528,14 @@ func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 		case ContractCanceled:
 			return nil, ErrInvoiceAlreadyCanceled
 
-		case ContractSettled:
+		case ContractSettled, ContractPendingSettle:
 			return nil, ErrInvoiceAlreadySettled
 		}
 
 		return &InvoiceUpdateDesc{
 			UpdateType: SettleHodlInvoiceUpdate,
 			State: &InvoiceStateUpdateDesc{
-				NewState: ContractSettled,
+				NewState: ContractPendingSettle,
 				Preimage: &preimage,
 			},
 		}, nil
@@ -1409,14 +1562,19 @@ func (i *InvoiceRegistry) SettleHodlInvoice(ctx context.Context,
 	log.Debugf("Invoice%v: settled with preimage %v", invoiceRef,
 		invoice.Terms.PaymentPreimage)
 
-	// In the callback, we marked the invoice as settled. UpdateInvoice will
-	// have seen this and should have moved all htlcs that were accepted to
-	// the settled state. In the loop below, we go through all of these and
-	// notify links and resolvers that are waiting for resolution. Any htlcs
-	// that were already settled before, will be notified again. This isn't
-	// necessary but doesn't hurt either.
+	// Wait for the final outcome of the htlcs before the links and
+	// resolvers learn the preimage.
+	i.trackPendingSettles(hash, invoice)
+
+	// In the callback, we marked the invoice as pending settle.
+	// UpdateInvoice will have seen this and should have moved all htlcs
+	// that were accepted to the pending settle state. In the loop below,
+	// we go through all of these and notify links and resolvers that are
+	// waiting for resolution. Any htlcs that were already settled before,
+	// will be notified again. This isn't necessary but doesn't hurt
+	// either.
 	for key, htlc := range invoice.Htlcs {
-		if htlc.State != HtlcStateSettled {
+		if !htlc.State.PreimageReleased() {
 			continue
 		}
 
@@ -1572,6 +1730,25 @@ func (i *InvoiceRegistry) notifyClients(hash lntypes.Hash,
 	select {
 	case i.invoiceEvents <- event:
 	case <-i.quit:
+	}
+}
+
+// NotifyNewBolt12Invoice sends an Open event for a new BOLT 12 invoice to the
+// connected subscribers. The invoice has no database row, so a subscriber that
+// connects later does not get the event. It returns without the event when ctx
+// ends, so that a caller can stop before the registry.
+func (i *InvoiceRegistry) NotifyNewBolt12Invoice(ctx context.Context,
+	hash lntypes.Hash, invoice *Invoice) {
+
+	event := &invoiceEvent{
+		invoice: invoice,
+		hash:    hash,
+	}
+
+	select {
+	case i.invoiceEvents <- event:
+	case <-i.quit:
+	case <-ctx.Done():
 	}
 }
 

@@ -32,8 +32,8 @@ var (
 	// not valid UTF-8.
 	ErrInvalidUTF8Description = errors.New("description is not valid UTF-8")
 
-	// ErrLengthNotMultipleOfHopHintLength is returned if the length of the
-	// route hint data is not a multiple of the hop hint length.
+	// ErrLengthNotMultipleOfHopHint is returned if the length of the route
+	// hint data is not a multiple of the hop hint length.
 	ErrLengthNotMultipleOfHopHint = errors.New("length is not a multiple " +
 		"of hop hint length")
 
@@ -81,6 +81,28 @@ func newDecodeOptions() *decodeOptions {
 // Decode parses the provided encoded invoice and returns a decoded Invoice if
 // it is valid by BOLT-0011 and matches the provided active network.
 func Decode(invoice string, net *chaincfg.Params, opts ...DecodeOption) (
+	*Invoice, error) {
+
+	return decode(invoice, net, lnwire.ValidateBoltText, opts...)
+}
+
+// DecodeStoredInvoice decodes a previously persisted local invoice for
+// historical display. It accepts legacy UTF-8 descriptions while retaining
+// signature and structural checks. Use Decode for external payment requests.
+func DecodeStoredInvoice(invoice string, net *chaincfg.Params) (
+	*Invoice, error) {
+
+	return decode(invoice, net, func(data []byte) error {
+		if !utf8.Valid(data) {
+			return lnwire.ErrInvalidBoltTextUTF8
+		}
+
+		return nil
+	})
+}
+
+func decode(invoice string, net *chaincfg.Params,
+	validateDescription func([]byte) error, opts ...DecodeOption) (
 	*Invoice, error) {
 
 	options := newDecodeOptions()
@@ -149,7 +171,9 @@ func Decode(invoice string, net *chaincfg.Params, opts ...DecodeOption) (
 	invoiceData := data[:len(data)-signatureBase32Len]
 
 	// Parse the timestamp and tagged fields, and fill the Invoice struct.
-	if err := parseData(&decodedInvoice, invoiceData, net); err != nil {
+	if err := parseData(
+		&decodedInvoice, invoiceData, net, validateDescription,
+	); err != nil {
 		return nil, err
 	}
 
@@ -188,6 +212,15 @@ func Decode(invoice string, net *chaincfg.Params, opts ...DecodeOption) (
 		}
 		if !signature.Verify(hash, decodedInvoice.Destination) {
 			return nil, fmt.Errorf("invalid invoice signature")
+		}
+
+		// BOLT 11 only lets a reader accept a high-S signature when it
+		// recovers the public key from it. With an explicit `n` field
+		// the signature must be in low-S form.
+		var sigS btcec.ModNScalar
+		sigS.SetByteSlice(sig.RawBytes()[32:64])
+		if sigS.IsOverHalfOrder() {
+			return nil, ErrHighSSignature
 		}
 	} else {
 		headerByte := recoveryID + 27 + 4
@@ -235,7 +268,9 @@ func Decode(invoice string, net *chaincfg.Params, opts ...DecodeOption) (
 
 // parseData parses the data part of the invoice. It expects base32 data
 // returned from the bech32.Decode method, except signature.
-func parseData(invoice *Invoice, data []byte, net *chaincfg.Params) error {
+func parseData(invoice *Invoice, data []byte, net *chaincfg.Params,
+	validateDescription func([]byte) error) error {
+
 	// It must contain the timestamp, encoded using 35 bits (7 groups).
 	if len(data) < timestampBase32Len {
 		return fmt.Errorf("data too short: %d", len(data))
@@ -249,7 +284,8 @@ func parseData(invoice *Invoice, data []byte, net *chaincfg.Params) error {
 
 	// The rest are tagged parts.
 	tagData := data[7:]
-	return parseTaggedFields(invoice, tagData, net)
+
+	return parseTaggedFields(invoice, tagData, net, validateDescription)
 }
 
 // parseTimestamp converts a 35-bit timestamp (encoded in base32) to uint64.
@@ -264,8 +300,15 @@ func parseTimestamp(data []byte) (uint64, error) {
 
 // parseTaggedFields takes the base32 encoded tagged fields of the invoice, and
 // fills the Invoice struct accordingly.
-func parseTaggedFields(invoice *Invoice, fields []byte, net *chaincfg.Params) error {
-	index := 0
+func parseTaggedFields(invoice *Invoice, fields []byte, net *chaincfg.Params,
+	validateDescription func([]byte) error) error {
+
+	var (
+		index           int
+		paymentHashSeen bool
+		paymentAddrSeen bool
+	)
+
 	for len(fields)-index > 0 {
 		// If there are less than 3 groups to read, there cannot be more
 		// interesting information, as we need the type (1 group) and
@@ -294,28 +337,24 @@ func parseTaggedFields(invoice *Invoice, fields []byte, net *chaincfg.Params) er
 
 		switch typ {
 		case fieldTypeP:
-			if invoice.PaymentHash != nil {
-				// We skip the field if we have already seen a
-				// supported one.
-				continue
+			if paymentHashSeen {
+				return ErrDuplicatePaymentHash
 			}
+			paymentHashSeen = true
 
 			invoice.PaymentHash, err = parse32Bytes(base32Data)
 
 		case fieldTypeS:
-			if invoice.PaymentAddr.IsSome() {
-				// We skip the field if we have already seen a
-				// supported one.
-				continue
+			if paymentAddrSeen {
+				return ErrDuplicatePaymentAddr
 			}
+			paymentAddrSeen = true
 
 			addr, err := parse32Bytes(base32Data)
 			if err != nil {
 				return err
 			}
-			if addr != nil {
-				invoice.PaymentAddr = fn.Some(*addr)
-			}
+			invoice.PaymentAddr = fn.Some(*addr)
 
 		case fieldTypeD:
 			if invoice.Description != nil {
@@ -324,7 +363,9 @@ func parseTaggedFields(invoice *Invoice, fields []byte, net *chaincfg.Params) er
 				continue
 			}
 
-			invoice.Description, err = parseDescription(base32Data)
+			invoice.Description, err = parseDescription(
+				base32Data, validateDescription,
+			)
 
 		case fieldTypeM:
 			if invoice.Metadata != nil {
@@ -337,8 +378,9 @@ func parseTaggedFields(invoice *Invoice, fields []byte, net *chaincfg.Params) er
 
 		case fieldTypeN:
 			if invoice.Destination != nil {
-				// We skip the field if we have already seen a
-				// supported one.
+				// BOLT 11 only requires exactly one `p` and
+				// one `s` field, so for a repeated field we
+				// keep the first one we saw.
 				continue
 			}
 
@@ -346,8 +388,9 @@ func parseTaggedFields(invoice *Invoice, fields []byte, net *chaincfg.Params) er
 
 		case fieldTypeH:
 			if invoice.DescriptionHash != nil {
-				// We skip the field if we have already seen a
-				// supported one.
+				// BOLT 11 only requires exactly one `p` and
+				// one `s` field, so for a repeated field we
+				// keep the first one we saw.
 				continue
 			}
 
@@ -446,10 +489,11 @@ func parseFieldDataLength(data []byte) (uint16, error) {
 func parse32Bytes(data []byte) (*[32]byte, error) {
 	var paymentHash [32]byte
 
-	// As BOLT-11 states, a reader must skip over the 32-byte fields if
-	// it does not have a length of 52, so avoid returning an error.
+	// BOLT 11 requires a reader to fail on a fixed length field (p, h, s,
+	// n) with the wrong length, rather than skip it.
 	if len(data) != hashBase32Len {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %d groups, expected %d",
+			ErrInvalidFixedFieldLength, len(data), hashBase32Len)
 	}
 
 	hash, err := bech32.ConvertBits(data, 5, 8, false)
@@ -464,14 +508,16 @@ func parse32Bytes(data []byte) (*[32]byte, error) {
 
 // parseDescription converts the data (encoded in base32) into a string to use
 // as the description.
-func parseDescription(data []byte) (*string, error) {
+func parseDescription(data []byte, validateDescription func([]byte) error) (
+	*string, error) {
+
 	base256Data, err := bech32.ConvertBits(data, 5, 8, false)
 	if err != nil {
 		return nil, err
 	}
 
-	if !utf8.Valid(base256Data) {
-		return nil, ErrInvalidUTF8Description
+	if err := validateDescription(base256Data); err != nil {
+		return nil, invoiceDescriptionError(err)
 	}
 
 	description := string(base256Data)
@@ -488,10 +534,11 @@ func parseMetadata(data []byte) ([]byte, error) {
 // parseDestination converts the data (encoded in base32) into a 33-byte public
 // key of the payee node.
 func parseDestination(data []byte) (*btcec.PublicKey, error) {
-	// As BOLT-11 states, a reader must skip over the destination field
-	// if it does not have a length of 53, so avoid returning an error.
+	// BOLT 11 requires a reader to fail on a destination field that
+	// doesn't have a length of 53, rather than skip it.
 	if len(data) != pubKeyBase32Len {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %d groups, expected %d",
+			ErrInvalidFixedFieldLength, len(data), pubKeyBase32Len)
 	}
 
 	base256Data, err := bech32.ConvertBits(data, 5, 8, false)

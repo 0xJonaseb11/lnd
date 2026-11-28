@@ -11,6 +11,14 @@ import (
 
 var allTestCases = []*lntest.TestCase{
 	{
+		Name:     "link failure force close",
+		TestFunc: testLinkFailureForceClose,
+	},
+	{
+		Name:     "local reputation log only",
+		TestFunc: testLocalReputationLogOnly,
+	},
+	{
 		Name:     "update channel status",
 		TestFunc: testUpdateChanStatus,
 	},
@@ -33,6 +41,10 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "data loss protection",
 		TestFunc: testDataLossProtection,
+	},
+	{
+		Name:     "breach conf hint isolated by script",
+		TestFunc: testBreachConfHintPoisonedByFakeFunding,
 	},
 	{
 		Name:     "send all coins",
@@ -163,6 +175,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testUpdateChannelPolicyFeeRateAccuracy,
 	},
 	{
+		Name:     "update channel policy partial",
+		TestFunc: testUpdateChannelPolicyPartial,
+	},
+	{
 		Name:     "unannounced channels",
 		TestFunc: testUnannouncedChannels,
 	},
@@ -259,6 +275,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testMaxChannelSize,
 	},
 	{
+		Name:     "reject absurd commit feerate",
+		TestFunc: testRejectAbsurdCommitFeerate,
+	},
+	{
 		Name:     "wumbo channels",
 		TestFunc: testWumboChannels,
 	},
@@ -309,6 +329,10 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "fund psbt custom lock",
 		TestFunc: testFundPsbtCustomLock,
+	},
+	{
+		Name:     "fund psbt no expiry lease",
+		TestFunc: testFundPsbtNoExpiryLease,
 	},
 	{
 		Name:     "resolution handoff",
@@ -424,6 +448,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testSendMultiPathPayment,
 	},
 	{
+		Name:     "MPP released sibling restart",
+		TestFunc: testMPPReleasedSiblingRestart,
+	},
+	{
 		Name:     "sendpayment amp invoice",
 		TestFunc: testSendPaymentAMPInvoice,
 	},
@@ -452,8 +480,12 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testForwardInterceptorBasic,
 	},
 	{
-		Name:     "forward interceptor restart",
-		TestFunc: testForwardInterceptorRestart,
+		Name:     "forward interceptor restart before resume",
+		TestFunc: testForwardInterceptorRestartBeforeResume,
+	},
+	{
+		Name:     "forward interceptor restart after resume",
+		TestFunc: testForwardInterceptorRestartAfterResume,
 	},
 	{
 		Name:     "forward interceptor on chain settle after restart",
@@ -578,6 +610,14 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "onion message forwarding",
 		TestFunc: testOnionMessageForwarding,
+	},
+	{
+		Name:     "create offer",
+		TestFunc: testCreateOffer,
+	},
+	{
+		Name:     "bolt12 invoice request",
+		TestFunc: testBolt12InvoiceRequest,
 	},
 	{
 		Name:     "sign verify message with addr",
@@ -834,6 +874,22 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "postgres network separation",
 		TestFunc: testPostgresNetworkSeparation,
+	},
+	{
+		Name:     "send onion",
+		TestFunc: testSendOnion,
+	},
+	{
+		Name:     "send onion twice",
+		TestFunc: testSendOnionTwice,
+	},
+	{
+		Name:     "send onion concurrency",
+		TestFunc: testSendOnionConcurrency,
+	},
+	{
+		Name:     "track onion",
+		TestFunc: testTrackOnion,
 	},
 }
 

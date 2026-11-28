@@ -1561,6 +1561,7 @@ func TestHTLCDustLimit(t *testing.T) {
 		chainfee.SatPerKWeight(
 			aliceChannel.channelState.LocalCommitment.FeePerKw,
 		),
+		false,
 	))
 	htlcAmount := lnwire.NewMSatFromSatoshis(htlcSat)
 
@@ -1655,10 +1656,10 @@ func TestHTLCSigNumber(t *testing.T) {
 	require.NoError(t, err, "unable to get fee")
 
 	belowDust := btcutil.Amount(500) + HtlcTimeoutFee(
-		channeldb.SingleFunderTweaklessBit, feePerKw,
+		channeldb.SingleFunderTweaklessBit, feePerKw, false,
 	)
 	aboveDust := btcutil.Amount(1400) + HtlcSuccessFee(
-		channeldb.SingleFunderTweaklessBit, feePerKw,
+		channeldb.SingleFunderTweaklessBit, feePerKw, false,
 	)
 
 	// ===================================================================
@@ -1806,6 +1807,7 @@ func TestChannelBalanceDustLimit(t *testing.T) {
 		chainfee.SatPerKWeight(
 			aliceChannel.channelState.LocalCommitment.FeePerKw,
 		),
+		false,
 	)
 
 	htlcAmount := lnwire.NewMSatFromSatoshis(htlcSat)
@@ -3244,9 +3246,21 @@ func restartChannel(channelOld *LightningChannel) (*LightningChannel, error) {
 		return nil, err
 	}
 
+	// The aux components are re-applied every time a channel is loaded in
+	// production, so a restart must not silently drop them here either.
+	// Otherwise the restarted side stops producing aux signatures while
+	// its peer still expects them.
+	var chanOpts []ChannelOpt
+	channelOld.leafStore.WhenSome(func(s AuxLeafStore) {
+		chanOpts = append(chanOpts, WithLeafStore(s))
+	})
+	channelOld.auxSigner.WhenSome(func(s AuxSigner) {
+		chanOpts = append(chanOpts, WithAuxSigner(s))
+	})
+
 	channelNew, err := NewLightningChannel(
 		channelOld.Signer, nodeChannels[0],
-		channelOld.sigPool,
+		channelOld.sigPool, chanOpts...,
 	)
 	if err != nil {
 		return nil, err
@@ -3490,10 +3504,16 @@ func testChanSyncOweCommitment(t *testing.T,
 	// At this point, we should be able to resume the prior state update
 	// without any issues, resulting in Alice settling the 3 htlc's, and
 	// adding one of her own.
+	// The link carries the aux signatures across from the wire message, so
+	// a faithful simulation of the restart has to do so as well.
+	aliceReAuxBlob, err := aliceReCommitSig.CustomRecords.Serialize()
+	require.NoError(t, err, "unable to serialize aux sig blob")
+
 	err = bobChannel.ReceiveNewCommitment(&CommitSigs{
 		CommitSig:  aliceReCommitSig.CommitSig,
 		HtlcSigs:   aliceReCommitSig.HtlcSigs,
 		PartialSig: aliceReCommitSig.PartialSig,
+		AuxSigBlob: aliceReAuxBlob,
 	})
 	require.NoError(t, err, "bob unable to process alice's commitment")
 	bobRevocation, _, _, err := bobChannel.RevokeCurrentCommitment()
@@ -4826,10 +4846,14 @@ func testChanSyncOweRevocationAndCommitForceTransition(t *testing.T,
 	// message to Bob.
 	_, _, err = aliceChannel.ReceiveRevocation(bobRevocation)
 	require.NoError(t, err, "alice unable to recv revocation")
+	bobAuxBlob, err := bobSigMsg.CustomRecords.Serialize()
+	require.NoError(t, err, "unable to serialize aux sig blob")
+
 	err = aliceChannel.ReceiveNewCommitment(&CommitSigs{
 		CommitSig:  bobSigMsg.CommitSig,
 		HtlcSigs:   bobSigMsg.HtlcSigs,
 		PartialSig: bobSigMsg.PartialSig,
+		AuxSigBlob: bobAuxBlob,
 	})
 	require.NoError(t, err, "alice unable to rev bob's commitment")
 	aliceRevocation, _, _, err = aliceChannel.RevokeCurrentCommitment()
@@ -5781,11 +5805,12 @@ func TestChanAvailableBalanceNearHtlcFee(t *testing.T) {
 	commitFee := lnwire.NewMSatFromSatoshis(
 		aliceChannel.channelState.LocalCommitment.CommitFee,
 	)
+	chanType := aliceChannel.channelState.ChanType
 	htlcTimeoutFee := lnwire.NewMSatFromSatoshis(
-		HtlcTimeoutFee(aliceChannel.channelState.ChanType, feeRate),
+		HtlcTimeoutFee(chanType, feeRate, false),
 	)
 	htlcSuccessFee := lnwire.NewMSatFromSatoshis(
-		HtlcSuccessFee(aliceChannel.channelState.ChanType, feeRate),
+		HtlcSuccessFee(chanType, feeRate, false),
 	)
 
 	// Helper method to check the current reported balance.
@@ -5952,11 +5977,12 @@ func TestChanCommitWeightDustHtlcs(t *testing.T) {
 	feeRate := chainfee.SatPerKWeight(
 		aliceChannel.channelState.LocalCommitment.FeePerKw,
 	)
+	chanType := aliceChannel.channelState.ChanType
 	htlcTimeoutFee := lnwire.NewMSatFromSatoshis(
-		HtlcTimeoutFee(aliceChannel.channelState.ChanType, feeRate),
+		HtlcTimeoutFee(chanType, feeRate, false),
 	)
 	htlcSuccessFee := lnwire.NewMSatFromSatoshis(
-		HtlcSuccessFee(aliceChannel.channelState.ChanType, feeRate),
+		HtlcSuccessFee(chanType, feeRate, false),
 	)
 
 	// Helper method to add an HTLC from Alice to Bob.
@@ -6074,13 +6100,191 @@ func TestSignCommitmentFailNotLockedIn(t *testing.T) {
 
 	// Next, we'll modify Alice's internal state to omit knowledge of Bob's
 	// next revocation point.
-	aliceChannel.channelState.RemoteNextRevocation = nil
+	aliceState := aliceChannel.channelState
+	aliceState.RemoteNextRevocation = fn.None[btcec.PublicKey]()
 
 	// If we now try to initiate a state update, then it should fail as
 	// Alice is unable to actually create a new state.
 	_, err = aliceChannel.SignNextCommitment(ctxb)
 	if err != ErrNoWindow {
 		t.Fatalf("expected ErrNoWindow, instead have: %v", err)
+	}
+}
+
+// TestReceiveRevocationInvalidState tests that rejected revocations leave the
+// channel state unchanged and don't prevent a later valid transition.
+func TestReceiveRevocationInvalidState(t *testing.T) {
+	t.Parallel()
+
+	noNextPoint := fn.None[btcec.PublicKey]()
+
+	testCases := []struct {
+		name     string
+		chanType channeldb.ChannelType
+
+		// dropNextPoint clears Alice's copy of Bob's next revocation
+		// point.
+		dropNextPoint bool
+	}{
+		{
+			name:     "tweakless",
+			chanType: channeldb.SingleFunderTweaklessBit,
+		},
+		{
+			name:          "tweakless no next point",
+			chanType:      channeldb.SingleFunderTweaklessBit,
+			dropNextPoint: true,
+		},
+		{
+			name: "taproot",
+			chanType: channeldb.SimpleTaprootFeatureBit |
+				channeldb.SingleFunderTweaklessBit |
+				channeldb.AnchorOutputsBit,
+		},
+		{
+			name: "taproot no next point",
+			chanType: channeldb.SimpleTaprootFeatureBit |
+				channeldb.SingleFunderTweaklessBit |
+				channeldb.AnchorOutputsBit,
+			dropNextPoint: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			aliceChannel, bobChannel, err := CreateTestChannels(
+				t, tc.chanType,
+			)
+			require.NoError(t, err)
+
+			aliceState := aliceChannel.channelState
+			if tc.dropNextPoint {
+				aliceState.RemoteNextRevocation = noNextPoint
+			}
+
+			// Generate a revocation message for the
+			// current commitment state.
+			bobHeight := bobChannel.commitChains.Local.tail().height
+			revMsg, err := bobChannel.generateRevocation(bobHeight)
+			require.NoError(t, err)
+
+			curPoint := aliceState.RemoteCurrentRevocation
+			nextPoint := aliceState.RemoteNextRevocation
+
+			_, _, err = aliceChannel.ReceiveRevocation(revMsg)
+			require.ErrorIs(t, err, ErrUnexpectedRevocation)
+
+			// The rejected transition must leave the
+			// revocation state unchanged.
+			require.Equal(
+				t, curPoint, aliceState.RemoteCurrentRevocation,
+			)
+			require.Equal(
+				t, nextPoint, aliceState.RemoteNextRevocation,
+			)
+			_, err = aliceState.RevocationStore.LookUp(bobHeight)
+			require.Error(t, err)
+
+			if tc.dropNextPoint {
+				return
+			}
+
+			// A normal state transition should still
+			// succeed afterwards.
+			require.NoError(
+				t, ForceStateTransition(
+					aliceChannel, bobChannel,
+				),
+			)
+			_, err = aliceState.RevocationStore.LookUp(bobHeight)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestReceiveRevocationWrongSecret tests that a revocation for the wrong
+// commitment point is rejected before the remote party's revocation state is
+// modified, and that the correct revocation can still be processed afterwards.
+func TestReceiveRevocationWrongSecret(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		chanType channeldb.ChannelType
+	}{
+		{
+			name:     "tweakless",
+			chanType: channeldb.SingleFunderTweaklessBit,
+		},
+		{
+			name: "taproot",
+			chanType: channeldb.SimpleTaprootFeatureBit |
+				channeldb.SingleFunderTweaklessBit |
+				channeldb.AnchorOutputsBit,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			aliceChannel, bobChannel, err := CreateTestChannels(
+				t, tc.chanType,
+			)
+			require.NoError(t, err)
+
+			// Give Alice an outstanding commitment for Bob so the
+			// revocation reaches the secret validation.
+			commitSigs, err := aliceChannel.SignNextCommitment(ctxb)
+			require.NoError(t, err)
+			err = bobChannel.ReceiveNewCommitment(
+				commitSigs.CommitSigs,
+			)
+			require.NoError(t, err)
+
+			bobHeight := bobChannel.commitChains.Local.tail().height
+			bobRevocation, _, _, err := bobChannel.
+				RevokeCurrentCommitment()
+			require.NoError(t, err)
+
+			aliceState := aliceChannel.channelState
+			currentPoint := aliceState.RemoteCurrentRevocation
+			nextPoint := aliceState.RemoteNextRevocation
+
+			// Corrupt the revealed secret so it no longer
+			// derives the remote party's current revocation
+			// point.
+			wrongRevocation := *bobRevocation
+			wrongRevocation.Revocation[0] ^= 1
+
+			_, _, err = aliceChannel.ReceiveRevocation(
+				&wrongRevocation,
+			)
+			require.EqualError(t, err, "revocation key mismatch")
+
+			// The rejected revocation must not advance
+			// either point or enter the bad secret in the
+			// revocation store.
+			require.Equal(
+				t, currentPoint,
+				aliceState.RemoteCurrentRevocation,
+			)
+			require.Equal(
+				t, nextPoint, aliceState.RemoteNextRevocation,
+			)
+			_, err = aliceState.RevocationStore.LookUp(bobHeight)
+			require.Error(t, err)
+
+			// The real revocation should still be accepted
+			// afterwards.
+			_, _, err = aliceChannel.ReceiveRevocation(
+				bobRevocation,
+			)
+			require.NoError(t, err)
+			_, err = aliceState.RevocationStore.LookUp(bobHeight)
+			require.NoError(t, err)
+		})
 	}
 }
 
@@ -6436,6 +6640,56 @@ func TestInvalidCommitSigError(t *testing.T) {
 	}
 }
 
+// TestInvalidPartialCommitSigError tests that if the remote party sends us an
+// invalid musig2 partial signature for a taproot channel, then we'll reject it
+// and return an InvalidPartialCommitSigError carrying the commitment details.
+// The error must also match *InvalidCommitSigError, as that's what the link
+// uses to decide whether to send the debug data to the remote party.
+func TestInvalidPartialCommitSigError(t *testing.T) {
+	t.Parallel()
+
+	// First, we'll make a taproot channel between Alice and Bob.
+	aliceChannel, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit|
+			channeldb.AnchorOutputsBit|
+			channeldb.SimpleTaprootFeatureBit,
+	)
+	require.NoError(t, err, "unable to create test channels")
+
+	// With the channel established, we'll now send a single HTLC from
+	// Alice to Bob.
+	var htlcAmt lnwire.MilliSatoshi = 100000
+	htlc, _ := createHTLC(0, htlcAmt)
+	addAndReceiveHTLC(t, aliceChannel, bobChannel, htlc, nil)
+
+	// Alice will now attempt to initiate a state transition.
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err, "unable to sign new commit")
+
+	// Before the partial signature gets to Bob, we'll mutate it, such
+	// that the signature is now actually invalid.
+	partialSig, err := aliceNewCommit.PartialSig.UnwrapOrErrV(
+		errNoPartialSig,
+	)
+	require.NoError(t, err)
+	partialSig.Sig.SetInt(1)
+	aliceNewCommit.PartialSig = lnwire.MaybePartialSigWithNonce(
+		&partialSig,
+	)
+
+	// Bob should reject this new state, and return the proper error.
+	err = bobChannel.ReceiveNewCommitment(aliceNewCommit.CommitSigs)
+	require.Error(t, err)
+
+	var partialSigErr *InvalidPartialCommitSigError
+	require.ErrorAs(t, err, &partialSigErr)
+	require.EqualValues(t, 1, partialSigErr.commitHeight)
+	require.NotEmpty(t, partialSigErr.commitTx)
+
+	var commitSigErr *InvalidCommitSigError
+	require.ErrorAs(t, err, &commitSigErr)
+}
+
 // TestChannelUnilateralCloseHtlcResolution tests that in the case of a
 // unilateral channel closure, then the party that didn't broadcast the
 // commitment is able to properly sweep all relevant outputs.
@@ -6484,6 +6738,7 @@ func TestChannelUnilateralCloseHtlcResolution(t *testing.T) {
 		aliceChannel.channelState.RemoteCurrentRevocation,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.NoError(t, err, "unable to create alice close summary")
 
@@ -6630,6 +6885,7 @@ func TestChannelUnilateralClosePendingCommit(t *testing.T) {
 		aliceChannel.channelState.RemoteCurrentRevocation,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.NoError(t, err, "unable to create alice close summary")
 
@@ -6642,13 +6898,16 @@ func TestChannelUnilateralClosePendingCommit(t *testing.T) {
 	// properly populated.
 	aliceRemoteChainTip, err := aliceChannel.channelState.RemoteCommitChainTip()
 	require.NoError(t, err, "unable to fetch remote chain tip")
+	bobNextPoint := aliceChannel.channelState.RemoteNextRevocation.
+		UnwrapOrFail(t)
 	aliceCloseSummary, err := NewUnilateralCloseSummary(
 		aliceChannel.channelState, aliceChannel.Signer,
 		spendDetail,
 		aliceRemoteChainTip.Commitment,
-		aliceChannel.channelState.RemoteNextRevocation,
+		&bobNextPoint,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.NoError(t, err, "unable to create alice close summary")
 
@@ -7296,6 +7555,7 @@ func TestChanReserveLocalInitiatorDustHtlc(t *testing.T) {
 		chainfee.SatPerKWeight(
 			aliceChannel.channelState.LocalCommitment.FeePerKw,
 		),
+		false,
 	)
 
 	// Set Alice's channel reserve to be low enough to carry the value of
@@ -7475,6 +7735,7 @@ func TestNewBreachRetributionSkipsDustHtlcs(t *testing.T) {
 		aliceChannel.channelState, revokedStateNum, 100, breachTx,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.NoError(t, err, "unable to create breach retribution")
 
@@ -8182,6 +8443,25 @@ func TestForceCloseFailLocalDataLoss(t *testing.T) {
 	require.ErrorIs(t, err, ErrForceCloseLocalDataLoss)
 }
 
+// TestForceCloseRestoredChannel verifies that a channel restored from an SCB
+// cannot enter the local force-close path without a local commitment.
+func TestForceCloseRestoredChannel(t *testing.T) {
+	t.Parallel()
+
+	aliceChannel, _, err := CreateTestChannels(
+		t, channeldb.SingleFunderBit,
+	)
+	require.NoError(t, err)
+
+	err = aliceChannel.channelState.ApplyChanStatus(
+		channeldb.ChanStatusRestored,
+	)
+	require.NoError(t, err)
+
+	_, err = aliceChannel.ForceClose()
+	require.ErrorIs(t, err, ErrForceCloseLocalDataLoss)
+}
+
 // TestForceCloseBorkedState tests that once we force close a channel, it's
 // marked as borked in the database. Additionally, all calls to mutate channel
 // state should also fail.
@@ -8395,18 +8675,22 @@ func TestChannelMaxFeeRate(t *testing.T) {
 func TestIdealCommitFeeRate(t *testing.T) {
 	t.Parallel()
 
-	// propertyTest tests that the validateFeeRate function always passes
-	// for the output returned by IdealCommitFeeRate for any valid random
-	// inputs fed to IdealCommitFeeRate.
+	// propertyTest checks that validateFeeRate passes for the output of
+	// IdealCommitFeeRate. The minimum relay fee is floored to match the
+	// value passed by the link.
 	propertyTest := func(c *LightningChannel) func(ma maxAlloc,
 		netFee, minRelayFee, maxAnchorFee fee) bool {
 
 		return func(ma maxAlloc, netFee, minRelayFee,
 			maxAnchorFee fee) bool {
 
+			minRelay := max(
+				chainfee.SatPerKWeight(minRelayFee),
+				chainfee.FeePerKwFloor,
+			)
 			idealFeeRate := c.IdealCommitFeeRate(
 				chainfee.SatPerKWeight(netFee),
-				chainfee.SatPerKWeight(minRelayFee),
+				minRelay,
 				chainfee.SatPerKWeight(maxAnchorFee),
 				float64(ma),
 			)
@@ -8712,6 +8996,70 @@ func TestChannelFeeRateFloor(t *testing.T) {
 		t.Fatalf("bob unable to process alice's new commitment: %v",
 			err)
 	}
+}
+
+// TestFeeUpdateRejectBelowFloor tests that a fee selected for a pre-existing
+// below-floor channel is rejected before it is added to the update log.
+func TestFeeUpdateRejectBelowFloor(t *testing.T) {
+	t.Parallel()
+
+	const (
+		channelCapacity = btcutil.Amount(500_000)
+		aliceBalance    = btcutil.Amount(5_045)
+	)
+
+	chanType := channeldb.SingleFunderTweaklessBit |
+		channeldb.AnchorOutputsBit | channeldb.ZeroHtlcTxFeeBit
+	feePerKw := chainfee.FeePerKwFloor - 3
+	commitFee := feePerKw.FeeForWeight(CommitWeight(chanType))
+	aliceBalanceBeforeFees := aliceBalance + commitFee + 2*AnchorSize
+
+	aliceChannel, _, err := createTestChannels(
+		t, chanType, channelCapacity, aliceBalanceBeforeFees, feePerKw,
+	)
+	require.NoError(t, err, "unable to create test channels")
+	localBalance := aliceChannel.channelState.LocalCommitment.LocalBalance
+	require.Equal(t, aliceBalance, localBalance.ToSatoshis())
+
+	absoluteMaxFee, _ := aliceChannel.MaxFeeRate(1)
+	require.Equal(t, chainfee.SatPerKWeight(251), absoluteMaxFee)
+
+	idealFeeRate := aliceChannel.IdealCommitFeeRate(
+		chainfee.FeePerKwFloor, chainfee.FeePerKwFloor, feePerKw, 0.5,
+	)
+	require.Equal(t, absoluteMaxFee, idealFeeRate)
+
+	initialLogIndex := aliceChannel.updateLogs.Local.logIndex
+	require.False(t, aliceChannel.OweCommitment())
+
+	err = aliceChannel.UpdateFee(idealFeeRate)
+	require.ErrorContains(t, err, "below fee floor")
+	require.Equal(t, initialLogIndex,
+		aliceChannel.updateLogs.Local.logIndex)
+	require.False(t, aliceChannel.OweCommitment())
+}
+
+// TestReceiveUpdateFeeRejectBelowFloor tests that an incoming fee update
+// below the floor is rejected before it is added to the remote update log.
+func TestReceiveUpdateFeeRejectBelowFloor(t *testing.T) {
+	t.Parallel()
+
+	_, bobChannel, err := CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err, "unable to create test channels")
+
+	initialLogIndex := bobChannel.updateLogs.Remote.logIndex
+
+	err = bobChannel.ReceiveUpdateFee(chainfee.FeePerKwFloor - 1)
+	require.ErrorContains(t, err, "below fee floor")
+	require.Equal(t, initialLogIndex,
+		bobChannel.updateLogs.Remote.logIndex)
+	require.Zero(t, bobChannel.updateLogs.Remote.Len())
+
+	// A fee update at the floor is still accepted.
+	require.NoError(t, bobChannel.ReceiveUpdateFee(chainfee.FeePerKwFloor))
+	require.Equal(t, 1, bobChannel.updateLogs.Remote.Len())
 }
 
 // TestFetchParent tests lookup of an entry's parent in the appropriate log.
@@ -10372,6 +10720,7 @@ func TestCreateBreachRetributionLegacy(t *testing.T) {
 	br, ourAmt, theirAmt, err := createBreachRetributionLegacy(
 		&revokedLog, aliceChannel.channelState, keyRing,
 		dummyPrivate, ourScript, theirScript, leaseExpiry,
+		fn.None[AuxSigner](),
 	)
 	require.NoError(t, err)
 
@@ -10399,6 +10748,85 @@ func TestCreateBreachRetributionLegacy(t *testing.T) {
 	// present).
 	require.EqualValues(t, revokedLog.LocalBalance.ToSatoshis(), ourAmt)
 	require.Equal(t, theirOp.Value, theirAmt)
+}
+
+// TestCreateBreachRetributionLegacyDustHtlcs tests that
+// `createBreachRetributionLegacy` skips dust HTLCs without leaving blank
+// entries in the returned retributions. A blank entry carries a nil sign
+// descriptor output, which downstream consumers don't expect.
+func TestCreateBreachRetributionLegacyDustHtlcs(t *testing.T) {
+	t.Parallel()
+
+	// Create dummy values for the test.
+	dummyPrivate, _ := btcec.PrivKeyFromBytes([]byte{1})
+
+	// Create a test channel.
+	aliceChannel, _, err := CreateTestChannels(
+		t, channeldb.ZeroHtlcTxFeeBit,
+	)
+	require.NoError(t, err)
+
+	chanState := aliceChannel.channelState
+
+	// Prepare the params needed to call the function. Note that the values
+	// here are not necessary "cryptography-correct", we just use them to
+	// construct the retribution.
+	leaseExpiry, keyRing, _ := deriveDummyRetributionParams(chanState)
+
+	// Use the remote commitment as our revocation log.
+	revokedLog := chanState.RemoteCommitment
+
+	ourOp := revokedLog.CommitTx.TxOut[0]
+	theirOp := revokedLog.CommitTx.TxOut[1]
+
+	// Create the dummy scripts.
+	ourScript := &WitnessScriptDesc{
+		OutputScript: ourOp.PkScript,
+	}
+	theirScript := &WitnessScriptDesc{
+		OutputScript: theirOp.PkScript,
+	}
+
+	// Add three HTLCs to the revocation log: one dust HTLC marked as
+	// trimmed via its stored output index, one dust HTLC by amount with a
+	// non-negative output index, and one non-dust HTLC. The channel type
+	// has zero HTLC transaction fees, so an HTLC is dust iff its amount is
+	// below the remote party's dust limit.
+	dustLimit := chanState.RemoteChanCfg.DustLimit
+	nonDustAmt := dustLimit + 1000
+	revokedLog.Htlcs = []channeldb.HTLC{
+		{
+			Incoming:    true,
+			Amt:         lnwire.NewMSatFromSatoshis(dustLimit - 1),
+			OutputIndex: -1,
+		},
+		{
+			Incoming:    true,
+			Amt:         lnwire.NewMSatFromSatoshis(dustLimit - 1),
+			OutputIndex: 3,
+		},
+		{
+			Incoming:    true,
+			Amt:         lnwire.NewMSatFromSatoshis(nonDustAmt),
+			OutputIndex: 2,
+		},
+	}
+
+	// Create the breach retribution using the legacy format.
+	br, _, _, err := createBreachRetributionLegacy(
+		&revokedLog, chanState, keyRing, dummyPrivate, ourScript,
+		theirScript, leaseExpiry, fn.None[AuxSigner](),
+	)
+	require.NoError(t, err)
+
+	// Both dust HTLCs must be skipped entirely, leaving a single, fully
+	// populated retribution behind.
+	require.Len(t, br.HtlcRetributions, 1)
+
+	hr := br.HtlcRetributions[0]
+	require.NotNil(t, hr.SignDesc.Output)
+	require.EqualValues(t, nonDustAmt, hr.SignDesc.Output.Value)
+	require.EqualValues(t, 2, hr.OutPoint.Index)
 }
 
 // TestNewBreachRetribution tests that the function `NewBreachRetribution`
@@ -10434,6 +10862,7 @@ func testNewBreachRetribution(t *testing.T, chanType channeldb.ChannelType) {
 		aliceChannel.channelState, stateNum, breachHeight, breachTx,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.ErrorIs(t, err, channeldb.ErrNoPastDeltas)
 
@@ -10443,6 +10872,7 @@ func testNewBreachRetribution(t *testing.T, chanType channeldb.ChannelType) {
 		aliceChannel.channelState, stateNum, breachHeight, nil,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.ErrorIs(t, err, channeldb.ErrNoPastDeltas)
 
@@ -10490,6 +10920,7 @@ func testNewBreachRetribution(t *testing.T, chanType channeldb.ChannelType) {
 		aliceChannel.channelState, stateNum, breachHeight, breachTx,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.NoError(t, err)
 
@@ -10503,6 +10934,7 @@ func testNewBreachRetribution(t *testing.T, chanType channeldb.ChannelType) {
 		aliceChannel.channelState, stateNum, breachHeight, nil,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.NoError(t, err)
 	assertRetribution(br, 1, 0)
@@ -10513,6 +10945,7 @@ func testNewBreachRetribution(t *testing.T, chanType channeldb.ChannelType) {
 		aliceChannel.channelState, stateNum+1, breachHeight, breachTx,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.ErrorIs(t, err, channeldb.ErrLogEntryNotFound)
 
@@ -10522,6 +10955,7 @@ func testNewBreachRetribution(t *testing.T, chanType channeldb.ChannelType) {
 		aliceChannel.channelState, stateNum+1, breachHeight, nil,
 		fn.Some[AuxLeafStore](&MockAuxLeafStore{}),
 		fn.Some[AuxContractResolver](&MockAuxContractResolver{}),
+		fn.None[AuxSigner](),
 	)
 	require.ErrorIs(t, err, channeldb.ErrLogEntryNotFound)
 }
@@ -10560,7 +10994,7 @@ func TestExtractPayDescs(t *testing.T) {
 	// scripts(`genHtlcScript`) as it should be tested independently.
 	incomingPDs, outgoingPDs, err := lnChan.extractPayDescs(
 		0, htlcs, lntypes.Dual[*CommitmentKeyRing]{}, lntypes.Local,
-		fn.None[CommitAuxLeaves](),
+		fn.None[CommitAuxLeaves](), false,
 	)
 	require.NoError(t, err)
 
@@ -10816,7 +11250,9 @@ func TestAsynchronousSendingContraint(t *testing.T) {
 
 	// |<----add-------
 	// make sure this htlc is non-dust for alice.
-	htlcFee := HtlcSuccessFee(channeldb.SingleFunderTweaklessBit, feePerKw)
+	htlcFee := HtlcSuccessFee(
+		channeldb.SingleFunderTweaklessBit, feePerKw, false,
+	)
 	// We need to take the remote dustlimit amount, because it the greater
 	// one.
 	htlcAmt2 := lnwire.NewMSatFromSatoshis(
@@ -10950,7 +11386,9 @@ func TestAsynchronousSendingWithFeeBuffer(t *testing.T) {
 	// commitment as well.
 	// |<----add-------
 	// make sure this htlc is non-dust for alice.
-	htlcFee := HtlcSuccessFee(channeldb.SingleFunderTweaklessBit, feePerKw)
+	htlcFee := HtlcSuccessFee(
+		channeldb.SingleFunderTweaklessBit, feePerKw, false,
+	)
 	htlcAmt2 := lnwire.NewMSatFromSatoshis(
 		aliceChannel.channelState.LocalChanCfg.DustLimit + htlcFee,
 	)
@@ -11034,7 +11472,9 @@ func TestAsynchronousSendingWithFeeBuffer(t *testing.T) {
 	//	---------------	|-----sig------>
 	//	<----rev-------	|---------------
 	// Update the non-dust amount because we updated the fee by 100%.
-	htlcFee = HtlcSuccessFee(channeldb.SingleFunderTweaklessBit, feePerKw*2)
+	htlcFee = HtlcSuccessFee(
+		channeldb.SingleFunderTweaklessBit, feePerKw*2, false,
+	)
 	htlcAmt3 := lnwire.NewMSatFromSatoshis(
 		aliceChannel.channelState.LocalChanCfg.DustLimit + htlcFee,
 	)
@@ -11955,4 +12395,964 @@ func TestEvaluateNoOpHtlc(t *testing.T) {
 
 		require.Equal(t, tc.expectedDeltas, tc.balanceDeltas)
 	}
+}
+
+// taprootOverlayChanType is the channel type of a taproot overlay channel. The
+// tapscript root bit is what marks it as one, and therefore as a channel whose
+// peer owes us an aux signature for every HTLC.
+var taprootOverlayChanType = channeldb.SingleFunderTweaklessBit |
+	channeldb.AnchorOutputsBit | channeldb.SimpleTaprootFeatureBit |
+	channeldb.TapscriptRootBit
+
+// auxHtlcAmt is the amount of the HTLCs added by createAuxHtlcChannels. It is
+// well above both channels' dust limit, so each such HTLC gets its own
+// commitment output and therefore its own signature.
+const auxHtlcAmt = btcutil.Amount(20000)
+
+// auxDustHtlcAmt is an amount below Bob's dust limit, so an HTLC of this size
+// gets no output on the commitment Alice signs for Bob, and therefore no
+// signature of either kind.
+const auxDustHtlcAmt = btcutil.Amount(1000)
+
+// addAuxHtlc adds a single HTLC of the given amount, offered by Alice and
+// received by Bob. The index seeds the payment preimage, so callers must pass a
+// distinct index for each HTLC added to the same pair of channels.
+func addAuxHtlc(t *testing.T, aliceChannel, bobChannel *LightningChannel,
+	idx int, amt btcutil.Amount) {
+
+	var fakeOnionBlob [lnwire.OnionPacketSize]byte
+	copy(
+		fakeOnionBlob[:],
+		bytes.Repeat([]byte{0x05}, lnwire.OnionPacketSize),
+	)
+
+	var preimage [32]byte
+	copy(preimage[:], bytes.Repeat([]byte{byte(idx)}, 32))
+
+	htlc := &lnwire.UpdateAddHTLC{
+		PaymentHash: sha256.Sum256(preimage[:]),
+		Amount:      lnwire.NewMSatFromSatoshis(amt),
+		Expiry:      uint32(10),
+		OnionBlob:   fakeOnionBlob,
+	}
+
+	htlcIndex, err := aliceChannel.AddHTLC(htlc, nil)
+	require.NoError(t, err, "unable to add htlc")
+
+	htlc.ID = htlcIndex
+	_, err = bobChannel.ReceiveHTLC(htlc)
+	require.NoError(t, err, "unable to recv htlc")
+}
+
+// createAuxHtlcChannels creates a pair of channels of the given type, with the
+// given number of HTLCs offered by Alice and received by Bob. The HTLCs are
+// well above the dust limit, so each of them gets its own commitment output
+// and therefore its own signature.
+func createAuxHtlcChannels(t *testing.T, chanType channeldb.ChannelType,
+	numHtlcs int) (*LightningChannel, *LightningChannel) {
+
+	aliceChannel, bobChannel, err := CreateTestChannels(t, chanType)
+	require.NoError(t, err, "unable to create test channels")
+
+	for idx := range numHtlcs {
+		addAuxHtlc(t, aliceChannel, bobChannel, idx, auxHtlcAmt)
+	}
+
+	return aliceChannel, bobChannel
+}
+
+// mockAuxSignerWithSigs installs an aux signer on the given channel that
+// reports the given number of unpacked signature slots, regardless of what the
+// remote party actually sent. That stands in for a peer whose commit_sig
+// carried that many aux signatures.
+func mockAuxSignerWithSigs(channel *LightningChannel,
+	numSigs int) *MockAuxSigner {
+
+	auxSigner := NewAuxSignerMock(EmptyMockJobHandler)
+	channel.auxSigner = fn.Some[AuxSigner](auxSigner)
+
+	slots := make([]fn.Option[tlv.Blob], numSigs)
+	for idx := range slots {
+		slots[idx] = fn.Some(tlv.Blob{0x01})
+	}
+
+	auxSigner.On("UnpackSigs", mock.Anything).Return(fn.Ok(slots))
+	auxSigner.On(
+		"VerifySecondLevelSigs", mock.Anything, mock.Anything,
+		mock.Anything,
+	).Return(nil)
+
+	return auxSigner
+}
+
+// TestAuxSigCount tests that a taproot overlay commitment is accepted only
+// when the remote party supplied exactly one aux signature per HTLC.
+//
+// A peer can otherwise withhold the aux signature for an HTLC: no verification
+// job is produced for it, nothing reports the omission, and the commitment
+// becomes our state carrying a signature we never received. At force close the
+// resolver then reads an empty signature out of that HTLC's custom records and
+// the second level HTLC cannot be swept.
+func TestAuxSigCount(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		numHtlcs     int
+		numDustHtlcs int
+		numSigs      int
+		expectErr    bool
+	}{{
+		// The honest case: an aux signer emits one signature per
+		// non-dust HTLC, so the counts line up.
+		name:     "one signature per htlc",
+		numHtlcs: 2,
+		numSigs:  2,
+	}, {
+		name:      "all signatures withheld",
+		numHtlcs:  1,
+		numSigs:   0,
+		expectErr: true,
+	}, {
+		// The subtler withholding: enough signatures to look
+		// plausible, but one HTLC left unsigned.
+		name:      "one signature withheld",
+		numHtlcs:  2,
+		numSigs:   1,
+		expectErr: true,
+	}, {
+		name:      "more signatures than htlcs",
+		numHtlcs:  1,
+		numSigs:   2,
+		expectErr: true,
+	}, {
+		// A dust HTLC has no output on the commitment, so it gets
+		// neither a BTC level nor an aux signature. This pins the
+		// invariant the count check relies on: the aux signatures are
+		// emitted on the same non-dust basis as the BTC level ones.
+		name:         "dust htlc gets no signature",
+		numHtlcs:     1,
+		numDustHtlcs: 1,
+		numSigs:      1,
+	}, {
+		// Signing the dust HTLC as well is exactly the divergence that
+		// the count check is there to catch.
+		name:         "dust htlc signed anyway",
+		numHtlcs:     1,
+		numDustHtlcs: 1,
+		numSigs:      2,
+		expectErr:    true,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			aliceChannel, bobChannel := createAuxHtlcChannels(
+				t, taprootOverlayChanType, tc.numHtlcs,
+			)
+			for idx := range tc.numDustHtlcs {
+				addAuxHtlc(
+					t, aliceChannel, bobChannel,
+					tc.numHtlcs+idx, auxDustHtlcAmt,
+				)
+			}
+
+			mockAuxSignerWithSigs(bobChannel, tc.numSigs)
+
+			aliceNewCommit, err := aliceChannel.SignNextCommitment(
+				ctxb,
+			)
+			require.NoError(t, err, "unable to sign commitment")
+
+			err = bobChannel.ReceiveNewCommitment(
+				aliceNewCommit.CommitSigs,
+			)
+			if !tc.expectErr {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorContains(
+				t, err, "number of aux htlc sig mismatch",
+			)
+		})
+	}
+}
+
+// TestAuxSigBlobOmittedFailsCommitment tests the same rejection, but driven by
+// the field a remote party actually controls: a commit_sig that carries no aux
+// signature custom record at all. ReceiveNewCommitment turns a nil AuxSigBlob
+// into fn.None, and a real aux signer unpacks that into no signatures.
+func TestAuxSigBlobOmittedFailsCommitment(t *testing.T) {
+	t.Parallel()
+
+	aliceChannel, bobChannel := createAuxHtlcChannels(
+		t, taprootOverlayChanType, 1,
+	)
+
+	// Bob's aux signer mirrors the real one: an absent blob unpacks to no
+	// signatures at all. We record what it was handed, so the test can
+	// show it exercised the absent blob branch rather than assuming it.
+	auxSigner := NewAuxSignerMock(EmptyMockJobHandler)
+	bobChannel.auxSigner = fn.Some[AuxSigner](auxSigner)
+
+	var unpackedBlob fn.Option[tlv.Blob]
+	auxSigner.On("UnpackSigs", mock.Anything).Run(func(a mock.Arguments) {
+		blob, ok := a.Get(0).(fn.Option[tlv.Blob])
+		require.True(t, ok)
+		unpackedBlob = blob
+	}).Return(fn.Ok[[]fn.Option[tlv.Blob]](nil))
+
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err, "unable to sign commitment")
+
+	// Alice's commit_sig does carry an aux signature blob. Stripping it is
+	// precisely what a peer omitting the custom record looks like here.
+	require.NotNil(t, aliceNewCommit.AuxSigBlob)
+	aliceNewCommit.AuxSigBlob = nil
+
+	err = bobChannel.ReceiveNewCommitment(aliceNewCommit.CommitSigs)
+	require.ErrorContains(t, err, "number of aux htlc sig mismatch")
+
+	// The blob really was absent by the time lnd asked the aux signer to
+	// unpack it, so this was the wire level case.
+	require.True(t, unpackedBlob.IsNone())
+}
+
+// TestAuxSigNotRequiredOnPlainChannel tests that a channel without the
+// tapscript root bit still accepts commitments carrying no aux signatures. The
+// aux signer is configured node wide, so a node running one also attaches it to
+// its plain channels, whose peers correctly send none. Requiring them there
+// would force close those channels.
+func TestAuxSigNotRequiredOnPlainChannel(t *testing.T) {
+	t.Parallel()
+
+	// The same channel type as the overlay one, minus the tapscript root
+	// bit, which is the only thing that marks a channel as an overlay.
+	plainChanType := taprootOverlayChanType &^ channeldb.TapscriptRootBit
+	aliceChannel, bobChannel := createAuxHtlcChannels(t, plainChanType, 1)
+
+	mockAuxSignerWithSigs(bobChannel, 0)
+
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err, "unable to sign commitment")
+
+	require.NoError(t, bobChannel.ReceiveNewCommitment(
+		aliceNewCommit.CommitSigs,
+	))
+}
+
+// TestAuxSigIgnoredOnPlainChannel tests that aux signatures sent for a channel
+// without the tapscript root bit are neither attached to the HTLC nor stored
+// with it. Only overlay channels use aux signatures, so the HTLC records of a
+// plain channel must not carry any.
+func TestAuxSigIgnoredOnPlainChannel(t *testing.T) {
+	t.Parallel()
+
+	plainChanType := taprootOverlayChanType &^ channeldb.TapscriptRootBit
+	aliceChannel, bobChannel := createAuxHtlcChannels(t, plainChanType, 1)
+
+	mockAuxSignerWithSigs(bobChannel, 1)
+
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err, "unable to sign commitment")
+
+	require.NoError(t, bobChannel.ReceiveNewCommitment(
+		aliceNewCommit.CommitSigs,
+	))
+
+	// Revoking persists the new local commitment, whose HTLC must not
+	// carry the aux signature.
+	_, _, _, err = bobChannel.RevokeCurrentCommitment()
+	require.NoError(t, err, "unable to revoke commitment")
+
+	htlcs := bobChannel.channelState.LocalCommitment.Htlcs
+	require.Len(t, htlcs, 1)
+
+	sigType := uint64(htlcCustomSigType.TypeVal())
+	require.NotContains(t, htlcs[0].CustomRecords, sigType)
+}
+
+// TestAuxSigNotRequiredWithoutAuxSigner tests that an overlay channel on a node
+// with no aux signer configured still accepts commitments carrying no aux
+// signatures. Without a signer there is nothing that could consume them, so
+// demanding them would only strand the channel.
+func TestAuxSigNotRequiredWithoutAuxSigner(t *testing.T) {
+	t.Parallel()
+
+	aliceChannel, bobChannel := createAuxHtlcChannels(
+		t, taprootOverlayChanType, 1,
+	)
+
+	bobChannel.auxSigner = fn.None[AuxSigner]()
+
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err, "unable to sign commitment")
+
+	require.NoError(t, bobChannel.ReceiveNewCommitment(
+		aliceNewCommit.CommitSigs,
+	))
+}
+
+// TestAuxSigRejectionFailsCommitment tests that when the aux signer rejects a
+// verification job, the new commitment is rejected as a whole. The count check
+// only establishes that a signature arrived for every HTLC; this is what makes
+// the aux signer's verdict on those signatures binding.
+func TestAuxSigRejectionFailsCommitment(t *testing.T) {
+	t.Parallel()
+
+	aliceChannel, bobChannel := createAuxHtlcChannels(
+		t, taprootOverlayChanType, 1,
+	)
+
+	auxSigner := NewAuxSignerMock(EmptyMockJobHandler)
+	bobChannel.auxSigner = fn.Some[AuxSigner](auxSigner)
+
+	// The peer sends a well formed blob with one entry for the single
+	// HTLC, so the count check passes and the aux signer gets to weigh in
+	// on the signature itself. It rejects.
+	auxSigner.On("UnpackSigs", mock.Anything).Return(
+		fn.Ok([]fn.Option[tlv.Blob]{fn.Some(tlv.Blob{0x01})}),
+	)
+	auxSigner.On(
+		"VerifySecondLevelSigs", mock.Anything, mock.Anything,
+		mock.Anything,
+	).Return(fmt.Errorf("second level sig verification failed"))
+
+	aliceNewCommit, err := aliceChannel.SignNextCommitment(ctxb)
+	require.NoError(t, err, "unable to sign commitment")
+
+	err = bobChannel.ReceiveNewCommitment(aliceNewCommit.CommitSigs)
+	require.ErrorContains(t, err, "unable to validate aux sigs")
+	require.ErrorContains(t, err, "second level sig verification failed")
+}
+
+// TestHtlcFeesSigHashDefault verifies that HtlcTimeoutFee and
+// HtlcSuccessFee return non-zero baked-in fees for taproot channels
+// with sigHashDefault=true, using the fixed sigHashDefaultFeeRate.
+func TestHtlcFeesSigHashDefault(t *testing.T) {
+	t.Parallel()
+
+	taprootChanType := channeldb.SimpleTaprootFeatureBit |
+		channeldb.AnchorOutputsBit |
+		channeldb.ZeroHtlcTxFeeBit |
+		channeldb.SingleFunderTweaklessBit
+
+	// With sigHashDefault=false, taproot channels have zero
+	// second-level fees (zero-fee HTLC path).
+	timeoutFeeOff := HtlcTimeoutFee(taprootChanType, 0, false)
+	successFeeOff := HtlcSuccessFee(taprootChanType, 0, false)
+	require.Zero(t, timeoutFeeOff,
+		"taproot timeout fee should be zero without sigHashDefault")
+	require.Zero(t, successFeeOff,
+		"taproot success fee should be zero without sigHashDefault")
+
+	// With sigHashDefault=true these functions return the fee baked into
+	// the pre-signed second-level tx: 1.1x the relay floor over the
+	// anchor-inclusive weight. See TestSecondLevelFeeBudget for why it is
+	// pinned to the floor rather than the commitment fee rate.
+	feeRate := chainfee.SatPerKWeight(2500)
+	timeoutFeeOn := HtlcTimeoutFee(taprootChanType, feeRate, true)
+	successFeeOn := HtlcSuccessFee(taprootChanType, feeRate, true)
+	require.NotZero(t, timeoutFeeOn,
+		"taproot timeout fee should be non-zero with sigHashDefault")
+	require.NotZero(t, successFeeOn,
+		"taproot success fee should be non-zero with sigHashDefault")
+
+	floorRate := chainfee.FeePerKwFloor * 11 / 10
+	expectedTimeout := floorRate.FeeForWeight(
+		SecondLevelTimeoutWeight(),
+	)
+	expectedSuccess := floorRate.FeeForWeight(
+		SecondLevelSuccessWeight(),
+	)
+	require.Equal(t, expectedTimeout, timeoutFeeOn)
+	require.Equal(t, expectedSuccess, successFeeOn)
+
+	// On the on-chain budget aux channels put on an HTLC, the fee and the
+	// anchor must leave a second-level output above the taproot dust
+	// limit, with headroom to pay for the sweep that later claims it.
+	// See TestSecondLevelOutputFundsSweep for that sweep.
+	auxHtlcSat := btcutil.Amount(1200)
+	dustLimit := DustLimitForSize(input.P2TRSize)
+	require.Greater(t, auxHtlcSat-timeoutFeeOn-AnchorSize, dustLimit)
+	require.Greater(t, auxHtlcSat-successFeeOn-AnchorSize, dustLimit)
+
+	// The minimum is a property of the relay floor, so it does not move
+	// with the negotiated commitment fee rate.
+	highFeeRate := chainfee.SatPerKWeight(50_000)
+	timeoutFeeHigh := HtlcTimeoutFee(
+		taprootChanType, highFeeRate, true,
+	)
+	successFeeHigh := HtlcSuccessFee(
+		taprootChanType, highFeeRate, true,
+	)
+	require.Equal(t, timeoutFeeOn, timeoutFeeHigh,
+		"min second-level fee must not depend on the commit fee rate")
+	require.Equal(t, successFeeOn, successFeeHigh,
+		"min second-level fee must not depend on the commit fee rate")
+
+	// Non-taproot channel types should not be affected by
+	// sigHashDefault flag.
+	anchorChanType := channeldb.AnchorOutputsBit |
+		channeldb.ZeroHtlcTxFeeBit |
+		channeldb.SingleFunderTweaklessBit
+	anchorTimeoutFee := HtlcTimeoutFee(
+		anchorChanType, highFeeRate, true,
+	)
+	require.Zero(t, anchorTimeoutFee,
+		"non-taproot zero-fee channel should still have zero fee")
+}
+
+// TestHtlcIsDustSigHashDefault exercises the deterministic-HTLC dust boundary
+// of HtlcIsDust: under sigHashDefault the on-chain HTLC output value is the
+// HTLC amount minus both the baked-in second-level fee and the AnchorSize of
+// the embedded CPFP anchor, so the dust threshold sits at
+// dustLimit + fee + AnchorSize. Every incoming/outgoing x local/remote
+// combination is tested one satoshi below the threshold, at exact equality,
+// and one satoshi above.
+func TestHtlcIsDustSigHashDefault(t *testing.T) {
+	t.Parallel()
+
+	customChanType := channeldb.SimpleTaprootFeatureBit |
+		channeldb.AnchorOutputsBit |
+		channeldb.ZeroHtlcTxFeeBit |
+		channeldb.SingleFunderTweaklessBit |
+		channeldb.TapscriptRootBit
+
+	const (
+		feePerKw  = chainfee.SatPerKWeight(2500)
+		dustLimit = btcutil.Amount(354)
+	)
+
+	timeoutFee := HtlcTimeoutFee(customChanType, feePerKw, true)
+	successFee := HtlcSuccessFee(customChanType, feePerKw, true)
+
+	testCases := []struct {
+		name        string
+		incoming    bool
+		whoseCommit lntypes.ChannelParty
+		fee         btcutil.Amount
+	}{{
+		// Incoming HTLC on our commitment sweeps via the success tx.
+		name:        "incoming local",
+		incoming:    true,
+		whoseCommit: lntypes.Local,
+		fee:         successFee,
+	}, {
+		// Incoming HTLC on their commitment: they added it, so the
+		// second level is a timeout tx.
+		name:        "incoming remote",
+		incoming:    true,
+		whoseCommit: lntypes.Remote,
+		fee:         timeoutFee,
+	}, {
+		// Outgoing HTLC on our commitment times out via the timeout
+		// tx.
+		name:        "outgoing local",
+		incoming:    false,
+		whoseCommit: lntypes.Local,
+		fee:         timeoutFee,
+	}, {
+		// Outgoing HTLC on their commitment: they receive it, so the
+		// second level is a success tx.
+		name:        "outgoing remote",
+		incoming:    false,
+		whoseCommit: lntypes.Remote,
+		fee:         successFee,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			threshold := dustLimit + tc.fee + AnchorSize
+
+			// One satoshi below the threshold the output value
+			// lands below the dust limit.
+			require.True(t, HtlcIsDust(
+				customChanType, tc.incoming, tc.whoseCommit,
+				feePerKw, threshold-1, dustLimit, true,
+			), "amount below threshold must be dust")
+
+			// At exact equality the output value equals the dust
+			// limit, which is spendable (strict less-than).
+			require.False(t, HtlcIsDust(
+				customChanType, tc.incoming, tc.whoseCommit,
+				feePerKw, threshold, dustLimit, true,
+			), "amount at threshold must not be dust")
+
+			// And one above is comfortably non-dust.
+			require.False(t, HtlcIsDust(
+				customChanType, tc.incoming, tc.whoseCommit,
+				feePerKw, threshold+1, dustLimit, true,
+			), "amount above threshold must not be dust")
+		})
+	}
+}
+
+// TestSecondLevelOutputFundsSweep builds the pre-signed second-level timeout
+// tx of an aux-channel HTLC with the fee actually baked in, and checks that
+// the output it leaves can pay for the sweep that claims it at the relay
+// floor, which is what the fee policy has to guarantee: the whole on-chain
+// BTC value of such an HTLC is a small fixed budget that pays the baked-in
+// fee, funds the CPFP anchor and must still leave an output that is non-dust
+// and able to fund its own sweep.
+func TestSecondLevelOutputFundsSweep(t *testing.T) {
+	t.Parallel()
+
+	customChanType := channeldb.SimpleTaprootFeatureBit |
+		channeldb.AnchorOutputsBit |
+		channeldb.ZeroHtlcTxFeeBit |
+		channeldb.SingleFunderTweaklessBit |
+		channeldb.TapscriptRootBit
+
+	// auxHtlcSat is the on-chain BTC value aux channels put on an HTLC
+	// (taproot-assets' DefaultOnChainHtlcSat).
+	const auxHtlcSat = btcutil.Amount(1200)
+	dustLimit := DustLimitForSize(input.P2TRSize)
+
+	revPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	delayPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	// The sweep of the second-level output is a single-input,
+	// single-output tx. At the relay floor it costs this much.
+	var sweepWeight input.TxWeightEstimator
+	sweepWeight.AddWitnessInput(input.TaprootSecondLevelHtlcWitnessSize)
+	sweepWeight.AddP2TROutput()
+	sweepFee := chainfee.FeePerKwFloor.FeeForWeight(sweepWeight.Weight())
+
+	// The fee market well above the relay floor, as any channel that
+	// negotiated a realistic commitment fee rate sees it.
+	busyRate := chainfee.SatPerKWeight(12_500)
+
+	// With the fee actually baked in, the HTLC output of the tx is above
+	// dust and the sweep that claims it at the relay floor still leaves
+	// an output above dust, so the value it carries can be claimed.
+	//
+	// The tx is built with the fee baked in, the way the channel state
+	// machine does.
+	bakedFee := HtlcTimeoutFee(customChanType, busyRate, true)
+	tx, err := CreateHtlcTimeoutTx(
+		customChanType, false, wire.OutPoint{Index: 1},
+		auxHtlcSat-bakedFee, 100, 5, 0, revPriv.PubKey(),
+		delayPriv.PubKey(), input.NoneTapLeaf(), true,
+	)
+	require.NoError(t, err)
+	require.Len(t, tx.TxOut, 2)
+	require.EqualValues(t, AnchorSize, tx.TxOut[1].Value)
+	require.Equal(t, auxHtlcSat-bakedFee-AnchorSize,
+		btcutil.Amount(tx.TxOut[0].Value))
+
+	secondLevelOut := btcutil.Amount(tx.TxOut[0].Value)
+	require.Greater(t, secondLevelOut, dustLimit)
+	require.Greater(t, secondLevelOut-sweepFee, dustLimit,
+		"the second-level output must fund its own sweep")
+}
+
+// sigHashDefaultBlob is the commitment blob the liveAuxSigner test double
+// treats as recording SigHashDefault. Any other blob records the default
+// sighash of the channel type.
+var sigHashDefaultBlob = tlv.Blob("sighash-default")
+
+// liveAuxSigner is an AuxSigner test double that answers HtlcSigHashType the
+// way a real aux signer does: a request that carries a channel ID is a
+// question about future state and is answered from the live feature
+// negotiation when that is known, any other request is answered from the
+// flag recorded in the given commitment blob.
+type liveAuxSigner struct {
+	*MockAuxSigner
+
+	// live is the negotiated answer. None means the peer has not
+	// (re)established the channel yet, so nothing is known.
+	live fn.Option[txscript.SigHashType]
+}
+
+// HtlcSigHashType answers from live negotiation for future state, and from
+// the commitment blob otherwise.
+func (l *liveAuxSigner) HtlcSigHashType(
+	req HtlcSigHashReq) fn.Option[txscript.SigHashType] {
+
+	if req.ChanID.IsSome() && l.live.IsSome() {
+		return l.live
+	}
+
+	blob := req.CommitBlob.UnwrapOr(nil)
+	if bytes.Equal(blob, sigHashDefaultBlob) {
+		return fn.Some(txscript.SigHashDefault)
+	}
+
+	return fn.None[txscript.SigHashType]()
+}
+
+// newLiveAuxSignerChannel creates a custom (tapscript root) channel instance
+// driven by a liveAuxSigner.
+func newLiveAuxSignerChannel(t *testing.T) (*LightningChannel,
+	*liveAuxSigner) {
+
+	t.Helper()
+
+	chanType := channeldb.SimpleTaprootFeatureBit |
+		channeldb.AnchorOutputsBit |
+		channeldb.ZeroHtlcTxFeeBit |
+		channeldb.SingleFunderTweaklessBit |
+		channeldb.TapscriptRootBit
+
+	aliceChannel, _, err := CreateTestChannels(t, chanType)
+	require.NoError(t, err)
+
+	signer := &liveAuxSigner{
+		MockAuxSigner: NewDefaultAuxSignerMock(t),
+	}
+	sigPool := NewSigPool(1, aliceChannel.Signer)
+	channel, err := NewLightningChannel(
+		aliceChannel.Signer, aliceChannel.channelState, sigPool,
+		WithLeafStore(&MockAuxLeafStore{}),
+		WithAuxSigner(signer),
+	)
+	require.NoError(t, err)
+
+	return channel, signer
+}
+
+// TestHtlcSigHashTypeFutureVsExisting asserts the rule the HTLC sighash type
+// is resolved by. Decisions about future commitments follow the aux signer's
+// live feature negotiation, which is picked up by RefreshHtlcSigHashType
+// once the channel is re-established. Decisions about a commitment that
+// already exists follow the flag recorded in that commitment's own blob and
+// never the live negotiation. A channel opened before both peers upgraded
+// therefore switches cleanly: its old commitments stay what they were built
+// as, and only the new ones use SigHashDefault.
+func TestHtlcSigHashTypeFutureVsExisting(t *testing.T) {
+	t.Parallel()
+
+	channel, signer := newLiveAuxSignerChannel(t)
+	chanType := channel.channelState.ChanType
+	legacySigHash := HtlcSigHashType(chanType)
+	noBlob := fn.None[tlv.Blob]()
+	defaultBlob := fn.Some(sigHashDefaultBlob)
+
+	// At construction the peer has not re-established the channel, so the
+	// aux signer answered from the latest local commitment, which
+	// predates the upgrade.
+	require.False(t, channel.IsChanSigHashDefault())
+	require.Equal(t, legacySigHash, channel.nextHtlcSigHashType())
+
+	// The peer re-establishes and the feature is now negotiated. Nothing
+	// changes until the channel is told to pick the live answer up.
+	signer.live = fn.Some(txscript.SigHashDefault)
+	require.False(t, channel.IsChanSigHashDefault())
+
+	channel.RefreshHtlcSigHashType()
+	require.True(t, channel.IsChanSigHashDefault())
+	require.Equal(
+		t, txscript.SigHashDefault, channel.nextHtlcSigHashType(),
+	)
+
+	// Existing commitments are untouched by the switch: one that was
+	// built before it still reports the legacy sighash, one built after
+	// reports SigHashDefault.
+	require.Equal(t, legacySigHash, channel.commitSigHashType(noBlob))
+	require.False(t, channel.commitSigHashDefault(noBlob))
+	require.True(t, channel.commitSigHashDefault(defaultBlob))
+
+	// The reverse holds as well. If the live negotiation is unknown again
+	// (a restart, before the peer reconnects) while the latest local
+	// commitment still predates the switch, new commitments fall back to
+	// that commitment's flag, and a commitment recorded as SigHashDefault
+	// keeps reporting SigHashDefault.
+	signer.live = fn.None[txscript.SigHashType]()
+	channel.RefreshHtlcSigHashType()
+	require.False(t, channel.IsChanSigHashDefault())
+	require.True(t, channel.commitSigHashDefault(defaultBlob))
+}
+
+// TestRestoredCommitmentUsesRecordedSigHash asserts that the HTLCs of a
+// commitment restored from disk are classified with the sighash recorded for
+// that commitment, not with the one new commitments use. An HTLC whose value
+// sits between the two dust thresholds has an output on a commitment built
+// with the legacy sighash and none on one built with SigHashDefault.
+func TestRestoredCommitmentUsesRecordedSigHash(t *testing.T) {
+	t.Parallel()
+
+	channel, signer := newLiveAuxSignerChannel(t)
+	state := channel.channelState
+	chanType := state.ChanType
+	feePerKw := chainfee.SatPerKWeight(state.LocalCommitment.FeePerKw)
+	dustLimit := state.LocalChanCfg.DustLimit
+
+	// Pick an incoming HTLC that is dust only under SigHashDefault.
+	htlcAmt := dustLimit + 100
+	require.False(t, HtlcIsDust(
+		chanType, true, lntypes.Local, feePerKw, htlcAmt, dustLimit,
+		false,
+	))
+	require.True(t, HtlcIsDust(
+		chanType, true, lntypes.Local, feePerKw, htlcAmt, dustLimit,
+		true,
+	))
+
+	localPoint := state.LocalChanCfg.RevocationBasePoint.PubKey
+	remotePoint := state.RemoteCurrentRevocation
+
+	restore := func(blob fn.Option[tlv.Blob]) *commitment {
+		diskCommit := state.LocalCommitment
+		diskCommit.CustomBlob = blob
+		diskCommit.Htlcs = []channeldb.HTLC{{
+			Amt:       lnwire.NewMSatFromSatoshis(htlcAmt),
+			Incoming:  true,
+			HtlcIndex: 0,
+			RHash:     [32]byte{1},
+		}}
+
+		commit, err := channel.diskCommitToMemCommit(
+			lntypes.Local, &diskCommit, localPoint, remotePoint,
+		)
+		require.NoError(t, err)
+		require.Len(t, commit.incomingHTLCs, 1)
+
+		return commit
+	}
+
+	// New commitments use SigHashDefault by now.
+	signer.live = fn.Some(txscript.SigHashDefault)
+	channel.RefreshHtlcSigHashType()
+	require.True(t, channel.IsChanSigHashDefault())
+
+	// A commitment recorded with the legacy sighash still has the HTLC
+	// output, so its script is restored.
+	legacy := restore(fn.None[tlv.Blob]())
+	require.NotEmpty(t, legacy.incomingHTLCs[0].ourPkScript)
+
+	// A commitment recorded with SigHashDefault trimmed the HTLC.
+	deterministic := restore(fn.Some(sigHashDefaultBlob))
+	require.Empty(t, deterministic.incomingHTLCs[0].ourPkScript)
+
+	// And the classification of a recorded commitment does not flip when
+	// new commitments go back to the legacy sighash.
+	signer.live = fn.None[txscript.SigHashType]()
+	channel.RefreshHtlcSigHashType()
+	require.False(t, channel.IsChanSigHashDefault())
+
+	deterministic = restore(fn.Some(sigHashDefaultBlob))
+	require.Empty(t, deterministic.incomingHTLCs[0].ourPkScript)
+}
+
+// TestHtlcResolutionsUseCommitmentSigHash asserts that the HTLC resolutions
+// of a commitment are derived with the sighash recorded in the blob of the
+// commitment being resolved, which the caller passes in, and not with the
+// one recorded for our latest local commitment. The two differ when the
+// remote party closes with a commitment built on the other side of a
+// sighash switch.
+func TestHtlcResolutionsUseCommitmentSigHash(t *testing.T) {
+	t.Parallel()
+
+	channel, signer := newLiveAuxSignerChannel(t)
+	state := channel.channelState
+	chanType := state.ChanType
+	feePerKw := chainfee.SatPerKWeight(state.LocalCommitment.FeePerKw)
+	dustLimit := state.RemoteChanCfg.DustLimit
+
+	// An HTLC that is dust only on a SigHashDefault commitment.
+	htlcAmt := dustLimit + 100
+	htlcs := []channeldb.HTLC{{
+		Amt:       lnwire.NewMSatFromSatoshis(htlcAmt),
+		Incoming:  true,
+		HtlcIndex: 0,
+		RHash:     [32]byte{1},
+	}}
+
+	keyRing := DeriveCommitmentKeys(
+		state.RemoteCurrentRevocation, lntypes.Remote, chanType,
+		&state.LocalChanCfg, &state.RemoteChanCfg,
+	)
+	commitTx := wire.NewMsgTx(2)
+
+	resolve := func(blob fn.Option[tlv.Blob]) (*HtlcResolutions, error) {
+		return extractHtlcResolutions(
+			feePerKw, lntypes.Remote, channel.Signer, htlcs,
+			keyRing, &state.LocalChanCfg, &state.RemoteChanCfg,
+			commitTx, 0, chanType, !state.IsInitiator, 0, state,
+			fn.None[CommitAuxLeaves](),
+			fn.None[AuxContractResolver](),
+			fn.Some[AuxSigner](signer), blob,
+		)
+	}
+
+	// Our latest local commitment records the legacy sighash. The remote
+	// commitment being resolved records SigHashDefault, under which the
+	// HTLC was trimmed, so there is nothing to resolve.
+	require.True(t, state.LocalCommitment.CustomBlob.IsNone())
+	res, err := resolve(fn.Some(sigHashDefaultBlob))
+	require.NoError(t, err)
+	require.Empty(t, res.IncomingHTLCs)
+	require.Empty(t, res.OutgoingHTLCs)
+
+	// The same HTLC on a commitment recorded with the legacy sighash is
+	// not dust and gets a resolution.
+	res, err = resolve(fn.None[tlv.Blob]())
+	require.NoError(t, err)
+	require.Len(t, res.IncomingHTLCs, 1)
+}
+
+// TestLegacyBreachRetributionUsesRevokedSigHash asserts that the HTLC dust
+// decisions of a breach retribution are made with the sighash recorded for
+// the revoked state itself, not with the one of our latest local commitment.
+func TestLegacyBreachRetributionUsesRevokedSigHash(t *testing.T) {
+	t.Parallel()
+
+	channel, signer := newLiveAuxSignerChannel(t)
+	chanState := channel.channelState
+	dummyPrivate, _ := btcec.PrivKeyFromBytes([]byte{1})
+	leaseExpiry, keyRing, _ := deriveDummyRetributionParams(chanState)
+
+	// An HTLC that is dust only on a SigHashDefault commitment. Its
+	// stored output index is non-negative, so the dust check is what
+	// decides whether it is part of the retribution.
+	dustLimit := chanState.RemoteChanCfg.DustLimit
+	htlcAmt := dustLimit + 100
+
+	retribution := func(blob fn.Option[tlv.Blob]) *BreachRetribution {
+		revokedLog := chanState.RemoteCommitment
+		revokedLog.CustomBlob = blob
+		revokedLog.Htlcs = []channeldb.HTLC{{
+			Incoming:    true,
+			Amt:         lnwire.NewMSatFromSatoshis(htlcAmt),
+			OutputIndex: 2,
+		}}
+
+		ourScript := &WitnessScriptDesc{
+			OutputScript: revokedLog.CommitTx.TxOut[0].PkScript,
+		}
+		theirScript := &WitnessScriptDesc{
+			OutputScript: revokedLog.CommitTx.TxOut[1].PkScript,
+		}
+
+		br, _, _, err := createBreachRetributionLegacy(
+			&revokedLog, chanState, keyRing, dummyPrivate,
+			ourScript, theirScript, leaseExpiry,
+			fn.Some[AuxSigner](signer),
+		)
+		require.NoError(t, err)
+
+		return br
+	}
+
+	// Our latest local commitment records the legacy sighash.
+	require.True(t, chanState.LocalCommitment.CustomBlob.IsNone())
+
+	// The revoked state records SigHashDefault: the HTLC was trimmed.
+	br := retribution(fn.Some(sigHashDefaultBlob))
+	require.Empty(t, br.HtlcRetributions)
+
+	// The revoked state records the legacy sighash: the HTLC has an
+	// output that must be punished.
+	br = retribution(fn.None[tlv.Blob]())
+	require.Len(t, br.HtlcRetributions, 1)
+}
+
+// sigHashDefaultAuxSigner is an AuxSigner that reports SigHashDefault for
+// every request, standing in for a channel whose every commitment was built
+// with DeterministicHTLCs.
+type sigHashDefaultAuxSigner struct {
+	*MockAuxSigner
+}
+
+// HtlcSigHashType always answers SigHashDefault.
+func (s *sigHashDefaultAuxSigner) HtlcSigHashType(
+	_ HtlcSigHashReq) fn.Option[txscript.SigHashType] {
+
+	return fn.Some(txscript.SigHashDefault)
+}
+
+// TestSigHashDefaultResolutionSweepAmount asserts that the sweep sign
+// descriptor of a SigHashDefault second-level HTLC resolution describes the
+// output that is actually on chain. The pre-signed second-level tx splits
+// its value between the HTLC output and the CPFP anchor, so the descriptor
+// must carry the HTLC output's value with the anchor carved out. Signing a
+// taproot spend against any other value yields an invalid signature and the
+// output could never be swept.
+func TestSigHashDefaultResolutionSweepAmount(t *testing.T) {
+	t.Parallel()
+
+	chanType := channeldb.SimpleTaprootFeatureBit |
+		channeldb.TapscriptRootBit
+
+	aliceChannel, bobChannel, err := CreateTestChannels(t, chanType)
+	require.NoError(t, err)
+
+	// Build the commitments with SigHashDefault second-level HTLCs.
+	sigHashDefault := uint32(txscript.SigHashDefault)
+	aliceChannel.htlcSigHashType.Store(sigHashDefault)
+	bobChannel.htlcSigHashType.Store(sigHashDefault)
+
+	// One HTLC from Alice to Bob, locked into both commitments.
+	preimage := bytes.Repeat([]byte{7}, 32)
+	htlc := &lnwire.UpdateAddHTLC{
+		PaymentHash: sha256.Sum256(preimage),
+		Amount:      lnwire.NewMSatFromSatoshis(100_000),
+		Expiry:      uint32(10),
+	}
+	_, err = aliceChannel.AddHTLC(htlc, nil)
+	require.NoError(t, err)
+	_, err = bobChannel.ReceiveHTLC(htlc)
+	require.NoError(t, err)
+	require.NoError(t, ForceStateTransition(aliceChannel, bobChannel))
+
+	// The commitments on chain record SigHashDefault.
+	aliceChannel.auxSigner = fn.Some[AuxSigner](&sigHashDefaultAuxSigner{
+		MockAuxSigner: NewDefaultAuxSignerMock(t),
+	})
+	bobChannel.auxSigner = fn.Some[AuxSigner](&sigHashDefaultAuxSigner{
+		MockAuxSigner: NewDefaultAuxSignerMock(t),
+	})
+
+	assertSweepDesc := func(secondLevelTx *wire.MsgTx,
+		sweepDesc input.SignDescriptor) {
+
+		t.Helper()
+
+		// HTLC output first, CPFP anchor second.
+		require.Len(t, secondLevelTx.TxOut, 2)
+		htlcOut := secondLevelTx.TxOut[0]
+		require.EqualValues(
+			t, AnchorSize, secondLevelTx.TxOut[1].Value,
+		)
+
+		// The sweep descriptor targets exactly the HTLC output.
+		require.Equal(t, htlcOut.Value, sweepDesc.Output.Value)
+		require.Equal(t, htlcOut.PkScript, sweepDesc.Output.PkScript)
+
+		prevOut := sweepDesc.PrevOutputFetcher.FetchPrevOutput(
+			wire.OutPoint{},
+		)
+		require.Equal(t, htlcOut.Value, prevOut.Value)
+		require.Equal(t, htlcOut.PkScript, prevOut.PkScript)
+	}
+
+	// Alice offered the HTLC, so her force close yields the timeout path.
+	aliceClose, err := aliceChannel.ForceClose()
+	require.NoError(t, err)
+	aliceRes, err := aliceClose.ContractResolutions.UnwrapOrErr(
+		errors.New("no resolutions"),
+	)
+	require.NoError(t, err)
+	require.Len(t, aliceRes.HtlcResolutions.OutgoingHTLCs, 1)
+	outgoing := aliceRes.HtlcResolutions.OutgoingHTLCs[0]
+	require.NotNil(t, outgoing.SignedTimeoutTx)
+	assertSweepDesc(outgoing.SignedTimeoutTx, outgoing.SweepSignDesc)
+
+	// Bob accepted it, so his force close yields the success path.
+	bobClose, err := bobChannel.ForceClose()
+	require.NoError(t, err)
+	bobRes, err := bobClose.ContractResolutions.UnwrapOrErr(
+		errors.New("no resolutions"),
+	)
+	require.NoError(t, err)
+	require.Len(t, bobRes.HtlcResolutions.IncomingHTLCs, 1)
+	incoming := bobRes.HtlcResolutions.IncomingHTLCs[0]
+	require.NotNil(t, incoming.SignedSuccessTx)
+	assertSweepDesc(incoming.SignedSuccessTx, incoming.SweepSignDesc)
 }

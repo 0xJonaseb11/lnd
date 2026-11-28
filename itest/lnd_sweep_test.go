@@ -1855,7 +1855,7 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 	// Create numPayments HTLCs on Bob's incoming and outgoing channels.
 	preimages := make([][]byte, 0, numPayments)
 	streams := make([]rpc.SingleInvoiceClient, 0, numPayments)
-	for i := 0; i < numPayments; i++ {
+	for range numPayments {
 		// Create the preimage.
 		var preimage lntypes.Preimage
 		copy(preimage[:], ht.Random32Bytes())
@@ -1909,9 +1909,10 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 	// Suspend Bob so he won't get the preimage from Carol.
 	restartBob := ht.SuspendNode(bob)
 
-	// Carol settles the first invoice.
+	// Carol settles the first invoice. Since Bob is offline, the settle
+	// can't be locked in, so the invoice is pending settlement.
 	carol.RPC.SettleInvoice(preimages[0])
-	ht.AssertInvoiceState(streams[0], lnrpc.Invoice_SETTLED)
+	ht.AssertInvoiceState(streams[0], lnrpc.Invoice_PENDING_SETTLE)
 
 	// Carol goes offline so the preimage won't be sent to Bob.
 	restartCarol := ht.SuspendNode(carol)

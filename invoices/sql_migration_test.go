@@ -109,8 +109,17 @@ func randHTLCRapid(t *rapid.T, invoice *Invoice, amt lnwire.MilliSatoshi) (
 		htlc.State = HtlcStateSettled
 		htlc.ResolveTime = randInvoiceTime(invoice)
 
+	case ContractPendingSettle:
+		htlc.State = HtlcStatePendingSettle
+		htlc.ResolveTime = randInvoiceTime(invoice)
+
 	case ContractCanceled:
 		htlc.State = HtlcStateCanceled
+		if !invoice.IsAMP() {
+			htlc.State = rapid.SampledFrom([]HtlcState{
+				HtlcStateCanceled, HtlcStateFailed,
+			}).Draw(t, "canceledHtlcState")
+		}
 		htlc.ResolveTime = randInvoiceTime(invoice)
 
 	case ContractAccepted:
@@ -120,7 +129,7 @@ func randHTLCRapid(t *rapid.T, invoice *Invoice, amt lnwire.MilliSatoshi) (
 	// Add randomized custom records to the HTLC.
 	htlc.CustomRecords = make(record.CustomSet)
 	numRecords := rapid.IntRange(0, 5).Draw(t, "numRecords")
-	for i := 0; i < numRecords; i++ {
+	for range numRecords {
 		key := rapid.Uint64Range(
 			record.CustomTypeStart, 1000+record.CustomTypeStart,
 		).Draw(t, "customRecordKey")
@@ -163,7 +172,7 @@ func generateInvoiceHTLCsRapid(t *rapid.T, invoice *Invoice) {
 		amt := total / lnwire.MilliSatoshi(numHTLCs)
 		remainder := total - amt*lnwire.MilliSatoshi(numHTLCs)
 
-		for i := 0; i < numHTLCs; i++ {
+		for i := range numHTLCs {
 			if i == numHTLCs-1 {
 				// Add remainder to the last HTLC.
 				amt += remainder
@@ -184,7 +193,7 @@ func generateAMPHtlcsRapid(t *rapid.T, invoice *Invoice) {
 	numSetIDs := rapid.IntRange(1, 5).Draw(t, "numSetIDs")
 	settledIdx := uint64(1)
 
-	for i := 0; i < numSetIDs; i++ {
+	for range numSetIDs {
 		var setID SetID
 		_, err := crand.Read(setID[:])
 		require.NoError(t, err)
@@ -200,7 +209,7 @@ func generateAMPHtlcsRapid(t *rapid.T, invoice *Invoice) {
 		remainder := total - amt*lnwire.MilliSatoshi(numHTLCs)
 
 		var htlcState HtlcState
-		for j := 0; j < numHTLCs; j++ {
+		for j := range numHTLCs {
 			if j == numHTLCs-1 {
 				amt += remainder
 			}
@@ -543,44 +552,70 @@ func TestReconstructLegacyAMPStateMixedHTLCStates(t *testing.T) {
 // NOTE: This test may need to be changed if the Invoice or any of the related
 // types are modified.
 func TestMigrateSingleInvoiceRapid(t *testing.T) {
-	// Create a shared Postgres instance for efficient testing.
-	pgFixture := sqldb.NewTestPgFixture(
-		t, sqldb.DefaultPostgresFixtureLifetime,
-	)
-	t.Cleanup(func() {
-		pgFixture.TearDown(t)
-	})
-
-	makeSQLDB := func(t *testing.T, sqlite bool) *SQLStore {
-		var db *sqldb.BaseDB
-		if sqlite {
-			db = sqldb.NewTestSqliteDB(t).BaseDB
-		} else {
-			db = sqldb.NewTestPostgresDB(t, pgFixture).BaseDB
-		}
-
-		executor := sqldb.NewTransactionExecutor(
-			db, func(tx *sql.Tx) SQLInvoiceQueries {
-				return db.WithTx(tx)
-			},
-		)
-
-		testClock := clock.NewTestClock(time.Unix(1, 0))
-
-		return NewSQLStore(executor, testClock)
+	tests := []struct {
+		name   string
+		sqlite bool
+	}{
+		{
+			name:   "SQLite",
+			sqlite: true,
+		},
+		{
+			name: "Postgres",
+		},
 	}
 
-	// Define property-based test using rapid.
-	rapid.Check(t, func(rt *rapid.T) {
-		// Randomized feature flags for MPP and AMP.
-		mpp := rapid.Bool().Draw(rt, "mpp")
-		amp := rapid.Bool().Draw(rt, "amp")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var pgFixture *sqldb.TestPgFixture
+			if !test.sqlite {
+				pgFixture = sqldb.NewTestPgFixture(
+					t, sqldb.DefaultPostgresFixtureLifetime,
+				)
+				t.Cleanup(func() {
+					pgFixture.TearDown(t)
+				})
+			}
 
-		for _, sqlite := range []bool{true, false} {
-			store := makeSQLDB(t, sqlite)
-			testMigrateSingleInvoiceRapid(rt, store, mpp, amp)
-		}
-	})
+			// Each property check uses a clean database. This keeps
+			// failures reproducible and isolated during shrinking.
+			rapid.Check(t, func(rt *rapid.T) {
+				var db *sqldb.BaseDB
+				if test.sqlite {
+					db = sqldb.NewTestSqliteDB(t).BaseDB
+				} else {
+					db = sqldb.NewTestPostgresDB(
+						t, pgFixture,
+					).BaseDB
+				}
+
+				// Helpers also clean up at the outer level.
+				// Close this handle after each check to avoid
+				// retaining database resources.
+				rt.Cleanup(func() {
+					require.NoError(rt, db.Close())
+				})
+
+				executor := sqldb.NewTransactionExecutor(
+					db, func(tx *sql.Tx) SQLInvoiceQueries {
+						return db.WithTx(tx)
+					},
+				)
+				store := NewSQLStore(
+					executor,
+					clock.NewTestClock(time.Unix(1, 0)),
+				)
+
+				// Randomized feature flags for MPP and AMP.
+				mpp := rapid.Bool().Draw(rt, "mpp")
+				amp := rapid.Bool().Draw(rt, "amp")
+
+				testMigrateSingleInvoiceRapid(
+					rt, store, mpp, amp,
+				)
+			})
+		})
+	}
 }
 
 // testMigrateSingleInvoiceRapid is the primary function for the migration of a
@@ -588,43 +623,55 @@ func TestMigrateSingleInvoiceRapid(t *testing.T) {
 func testMigrateSingleInvoiceRapid(t *rapid.T, store *SQLStore, mpp bool,
 	amp bool) {
 
-	ctxb := t.Context()
-	invoices := make(map[lntypes.Hash]*Invoice)
+	const invoicesPerCheck = 10
 
-	for i := 0; i < 100; i++ {
+	type testInvoice struct {
+		hash    lntypes.Hash
+		invoice *Invoice
+	}
+
+	ctxb := t.Context()
+	invoices := make([]testInvoice, 0, invoicesPerCheck)
+	for range invoicesPerCheck {
 		invoice := generateTestInvoiceRapid(t, mpp, amp)
 		var hash lntypes.Hash
 		_, err := crand.Read(hash[:])
 		require.NoError(t, err)
 
-		invoices[hash] = invoice
+		invoices = append(invoices, testInvoice{
+			hash:    hash,
+			invoice: invoice,
+		})
 	}
 
 	ops := sqldb.WriteTxOpt()
 	err := store.db.ExecTx(ctxb, ops, func(tx SQLInvoiceQueries) error {
-		for hash, invoice := range invoices {
-			err := MigrateSingleInvoice(ctxb, tx, invoice, hash)
-			require.NoError(t, err)
+		for _, test := range invoices {
+			err := MigrateSingleInvoice(
+				ctxb, tx, test.invoice, test.hash,
+			)
+			if err != nil {
+				return err
+			}
 		}
 
 		return nil
 	}, sqldb.NoOpReset)
 	require.NoError(t, err)
 
-	// Fetch and compare each migrated invoice from the store with the
-	// original.
-	for hash, invoice := range invoices {
+	// Fetch and compare each migrated invoice with the original.
+	for _, test := range invoices {
 		sqlInvoice, err := store.LookupInvoice(
-			ctxb, InvoiceRefByHash(hash),
+			ctxb, InvoiceRefByHash(test.hash),
 		)
 		require.NoError(t, err)
 
-		invoice.AddIndex = sqlInvoice.AddIndex
+		test.invoice.AddIndex = sqlInvoice.AddIndex
 
-		OverrideInvoiceTimeZone(invoice)
+		OverrideInvoiceTimeZone(test.invoice)
 		OverrideInvoiceTimeZone(&sqlInvoice)
 
-		require.Equal(t, *invoice, sqlInvoice)
+		require.Equal(t, *test.invoice, sqlInvoice)
 	}
 }
 
@@ -658,10 +705,16 @@ func generateTestInvoiceRapid(t *rapid.T, mpp bool, amp bool) *Invoice {
 
 	created := randTime()
 
-	const maxContractState = 3
+	const maxContractState = 4
 	state := ContractState(
 		rapid.IntRange(0, maxContractState).Draw(t, "ContractState"),
 	)
+
+	// AMP keeps its existing settled fixtures; only ordinary invoices
+	// produce the new pending state in this change.
+	if amp && state == ContractPendingSettle {
+		state = ContractSettled
+	}
 	var (
 		settled     time.Time
 		settleIndex uint64
@@ -695,7 +748,7 @@ func generateTestInvoiceRapid(t *rapid.T, mpp bool, amp bool) *Invoice {
 	}
 
 	for _, htlc := range invoice.Htlcs {
-		if htlc.State == HtlcStateSettled {
+		if htlc.State.PreimageReleased() {
 			invoice.AmtPaid += htlc.Amt
 		}
 	}

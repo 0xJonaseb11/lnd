@@ -23,9 +23,13 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 		zeroConf          bool
 		scidAlias         bool
 		expectsErr        error
+
+		// allowStaticRemoteKey mirrors the dev config option that
+		// lets integration tests open static remote key channels.
+		allowStaticRemoteKey bool
 	}{
 		{
-			name: "explicit missing remote negotiation feature",
+			name: "explicit type without remote negotiation bit",
 			channelFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxRequired,
@@ -33,16 +37,19 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 			),
-			//nolint:ll
 			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx,
-			expectsChanType:   nil,
-			expectsErr:        nil,
+			expectsChanType: (*lnwire.ChannelType)(
+				lnwire.NewRawFeatureVector(
+					lnwire.StaticRemoteKeyRequired,
+					lnwire.AnchorsZeroFeeHtlcTxRequired,
+				),
+			),
+			expectsErr: nil,
 		},
 		{
 			name: "explicit missing remote commitment feature",
@@ -53,11 +60,9 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsErr: errUnsupportedChannelType,
 		},
@@ -74,14 +79,12 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 				lnwire.ScriptEnforcedLeaseOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.ZeroConfOptional,
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 				lnwire.ScriptEnforcedLeaseOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeScriptEnforcedLease,
 			expectsChanType: (*lnwire.ChannelType)(
@@ -106,13 +109,11 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 				lnwire.ZeroConfOptional,
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.ZeroConfOptional,
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx,
 			expectsChanType: (*lnwire.ChannelType)(
@@ -138,14 +139,12 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 				lnwire.ScriptEnforcedLeaseOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.ScidAliasOptional,
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 				lnwire.ScriptEnforcedLeaseOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeScriptEnforcedLease,
 			expectsChanType: (*lnwire.ChannelType)(
@@ -170,13 +169,11 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 				lnwire.ScidAliasOptional,
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.ScidAliasOptional,
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx,
 			expectsChanType: (*lnwire.ChannelType)(
@@ -198,12 +195,10 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx,
 			expectsChanType: (*lnwire.ChannelType)(
@@ -215,21 +210,35 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			expectsErr: nil,
 		},
 		{
-			name: "explicit tweakless",
+			name: "explicit tweakless rejected",
 			channelFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 			),
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
-			expectsCommitType: lnwallet.CommitmentTypeTweakless,
+			expectsErr: lnwire.ErrChanTypeDeprecated,
+		},
+		{
+			name: "explicit tweakless allowed by dev config",
+			channelFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyRequired,
+			),
+			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+			),
+			remoteFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
+				lnwire.AnchorsZeroFeeHtlcTxOptional,
+			),
+			allowStaticRemoteKey: true,
+			expectsCommitType:    lnwallet.CommitmentTypeTweakless,
 			expectsChanType: (*lnwire.ChannelType)(
 				lnwire.NewRawFeatureVector(
 					lnwire.StaticRemoteKeyRequired,
@@ -238,41 +247,51 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			expectsErr: nil,
 		},
 		{
-			name:            "explicit legacy",
+			// The dev config only permits an explicit request, so
+			// a peer without static remote key support is still
+			// refused.
+			name: "explicit tweakless allowed but unsupported",
+			channelFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyRequired,
+			),
+			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
+			),
+			remoteFeatures:       lnwire.NewRawFeatureVector(),
+			allowStaticRemoteKey: true,
+			expectsErr:           errUnsupportedChannelType,
+		},
+		{
+			// An empty channel type asks for the legacy commitment
+			// type, which we no longer open. Note that this used to
+			// be accepted with no feature check at all.
+			name:            "explicit legacy rejected",
 			channelFeatures: lnwire.NewRawFeatureVector(),
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
-			expectsCommitType: lnwallet.CommitmentTypeLegacy,
-			expectsChanType: (*lnwire.ChannelType)(
-				lnwire.NewRawFeatureVector(),
-			),
-			expectsErr: nil,
+			expectsErr: lnwire.ErrChanTypeDeprecated,
 		},
-		// Both sides signal the explicit chan type bit, so we expect
-		// that we return the corresponding chan type feature bits,
-		// even though we didn't set a desired channel type.
+		// No desired channel type is set, so we expect the default
+		// selection to return the corresponding chan type feature bits,
+		// which are then signaled on the wire.
 		{
-			name:            "default explicit anchors",
+			name:            "default anchors",
 			channelFeatures: nil,
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
-			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx,
+			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx, //nolint:ll
 			expectsChanType: (*lnwire.ChannelType)(
 				lnwire.NewRawFeatureVector(
 					lnwire.StaticRemoteKeyRequired,
@@ -282,7 +301,7 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			expectsErr: nil,
 		},
 		{
-			name:            "implicit tweakless",
+			name:            "default tweakless rejected",
 			channelFeatures: nil,
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyRequired,
@@ -291,21 +310,19 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
 			),
-			expectsCommitType: lnwallet.CommitmentTypeTweakless,
-			expectsChanType:   nil,
-			expectsErr:        nil,
+			expectsErr: ErrNoAnchorSupport,
 		},
 		{
-			name:            "implicit legacy",
+			// Without mutual anchor support there is no acceptable
+			// fallback type. The test runs both peer orderings.
+			name:            "default legacy rejected",
 			channelFeatures: nil,
 			localFeatures:   lnwire.NewRawFeatureVector(),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.StaticRemoteKeyOptional,
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 			),
-			expectsCommitType: lnwallet.CommitmentTypeLegacy,
-			expectsChanType:   nil,
-			expectsErr:        nil,
+			expectsErr: ErrNoAnchorSupport,
 		},
 
 		// Test cases for final taproot channels with explicit
@@ -317,11 +334,9 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			),
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeSimpleTaprootFinal, //nolint:ll
 			expectsChanType: (*lnwire.ChannelType)(
@@ -340,12 +355,10 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.ScidAliasOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.ScidAliasOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeSimpleTaprootFinal, //nolint:ll
 			expectsChanType: (*lnwire.ChannelType)(
@@ -366,12 +379,10 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.ZeroConfOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.ZeroConfOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeSimpleTaprootFinal, //nolint:ll
 			expectsChanType: (*lnwire.ChannelType)(
@@ -395,13 +406,11 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.ScidAliasOptional,
 				lnwire.ZeroConfOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.ScidAliasOptional,
 				lnwire.ZeroConfOptional,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeSimpleTaprootFinal, //nolint:ll
 			expectsChanType: (*lnwire.ChannelType)(
@@ -423,32 +432,28 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 			),
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalFinal,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.SimpleTaprootChannelsOptionalStaging,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsErr: errUnsupportedChannelType,
 		},
 
-		// Test cases for implicit negotiation ignoring taproot feature
+		// Test cases for default negotiation ignoring taproot feature
 		// bits. Taproot channels require an explicit channel type.
 		{
 			//nolint:ll
-			name:            "implicit anchors preferred over taproot",
+			name:            "default anchors preferred over taproot",
 			channelFeatures: nil,
 			localFeatures: lnwire.NewRawFeatureVector(
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.SimpleTaprootChannelsOptionalStaging,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
 				lnwire.AnchorsZeroFeeHtlcTxOptional,
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.SimpleTaprootChannelsOptionalStaging,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			expectsCommitType: lnwallet.CommitmentTypeAnchorsZeroFeeHtlcTx, //nolint:ll
 			expectsChanType: (*lnwire.ChannelType)(
@@ -461,40 +466,32 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 		},
 		{
 			//nolint:ll
-			name:            "implicit ignores staging taproot without anchors",
+			name:            "default ignores staging taproot without anchors",
 			channelFeatures: nil,
 			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
 				lnwire.SimpleTaprootChannelsOptionalFinal,
 				lnwire.SimpleTaprootChannelsOptionalStaging,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
 				lnwire.SimpleTaprootChannelsOptionalStaging,
-				lnwire.ExplicitChannelTypeOptional,
 			),
-			expectsCommitType: lnwallet.CommitmentTypeLegacy,
-			expectsChanType: (*lnwire.ChannelType)(
-				lnwire.NewRawFeatureVector(),
-			),
-			expectsErr: nil,
+			expectsErr: ErrNoAnchorSupport,
 		},
 		{
 			//nolint:ll
-			name:            "implicit ignores final taproot without anchors",
+			name:            "default ignores final taproot without anchors",
 			channelFeatures: nil,
 			localFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
 				lnwire.SimpleTaprootChannelsOptionalFinal,
-				lnwire.ExplicitChannelTypeOptional,
 			),
 			remoteFeatures: lnwire.NewRawFeatureVector(
+				lnwire.StaticRemoteKeyOptional,
 				lnwire.SimpleTaprootChannelsOptionalFinal,
-				lnwire.ExplicitChannelTypeOptional,
 			),
-			expectsCommitType: lnwallet.CommitmentTypeLegacy,
-			expectsChanType: (*lnwire.ChannelType)(
-				lnwire.NewRawFeatureVector(),
-			),
-			expectsErr: nil,
+			expectsErr: ErrNoAnchorSupport,
 		},
 	}
 
@@ -517,6 +514,7 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 
 			lChan, lCommit, err := negotiateCommitmentType(
 				channelType, localFeatures, remoteFeatures,
+				testCase.allowStaticRemoteKey,
 			)
 
 			var (
@@ -542,6 +540,7 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 
 			rChan, rCommit, err := negotiateCommitmentType(
 				channelType, remoteFeatures, localFeatures,
+				testCase.allowStaticRemoteKey,
 			)
 
 			if rChan != nil {

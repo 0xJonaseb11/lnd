@@ -221,6 +221,17 @@ func (h *HarnessTest) Context() context.Context {
 	return h.runCtx
 }
 
+// NativeSQLEnabled returns true when the nodes run on a SQL database backend
+// with native SQL tables.
+func (h *HarnessTest) NativeSQLEnabled() bool {
+	if !h.manager.nativeSQL {
+		return false
+	}
+
+	return h.manager.dbBackend == node.BackendSqlite ||
+		h.manager.dbBackend == node.BackendPostgres
+}
+
 // setupWatchOnlyNode initializes a node with the watch-only accounts of an
 // associated remote signing instance.
 func (h *HarnessTest) setupWatchOnlyNode(name string,
@@ -536,7 +547,7 @@ func (h *HarnessTest) NewNodeWithCoins(name string,
 		totalAmount = fundAmount * numOutputs
 	)
 
-	for i := 0; i < numOutputs; i++ {
+	for range numOutputs {
 		h.createAndSendOutput(
 			node, fundAmount,
 			lnrpc.AddressType_WITNESS_PUBKEY_HASH,
@@ -781,8 +792,8 @@ func (h *HarnessTest) NewNodeWatchOnly(name string, extraArgs []string,
 	return hn
 }
 
-// CreateNodeWatchOnly creates a new node and asserts its creation. The function
-// will only create the node and will not start it.
+// CreateNewNode creates a new node and asserts its creation. The function will
+// only create the node and will not start it.
 func (h *HarnessTest) CreateNewNode(name string, extraArgs []string,
 	password []byte, noAuth bool) *node.HarnessNode {
 
@@ -990,6 +1001,13 @@ type OpenChannelParams struct {
 	// activates the default configured fee rate.
 	UseFeeRate bool
 
+	// RemoteChanReserveSat is the channel reserve, in satoshis, that the
+	// initiator requires the remote peer to maintain. It is the value that
+	// rides in open_channel as channel_reserve_satoshis, and so the value
+	// BOLT-02 compares both initial commitment outputs against. Zero leaves
+	// the node's own default in place.
+	RemoteChanReserveSat uint64
+
 	// FundMax is a boolean indicating whether the channel should be funded
 	// with the maximum possible amount from the wallet.
 	FundMax bool
@@ -1041,28 +1059,29 @@ func (h *HarnessTest) prepareOpenChannel(srcNode, destNode *node.HarnessNode,
 
 	// Prepare the request.
 	return &lnrpc.OpenChannelRequest{
-		NodePubkey:         destNode.PubKey[:],
-		LocalFundingAmount: int64(p.Amt),
-		PushSat:            int64(p.PushAmt),
-		Private:            p.Private,
-		TargetConf:         confTarget,
-		MinConfs:           minConfs,
-		SpendUnconfirmed:   p.SpendUnconfirmed,
-		MinHtlcMsat:        int64(p.MinHtlc),
-		RemoteMaxHtlcs:     uint32(p.RemoteMaxHtlcs),
-		FundingShim:        p.FundingShim,
-		SatPerVbyte:        uint64(p.SatPerVByte),
-		CommitmentType:     p.CommitmentType,
-		ZeroConf:           p.ZeroConf,
-		ScidAlias:          p.ScidAlias,
-		BaseFee:            p.BaseFee,
-		FeeRate:            p.FeeRate,
-		UseBaseFee:         p.UseBaseFee,
-		UseFeeRate:         p.UseFeeRate,
-		FundMax:            p.FundMax,
-		Memo:               p.Memo,
-		Outpoints:          p.Outpoints,
-		CloseAddress:       p.CloseAddress,
+		NodePubkey:           destNode.PubKey[:],
+		LocalFundingAmount:   int64(p.Amt),
+		PushSat:              int64(p.PushAmt),
+		Private:              p.Private,
+		TargetConf:           confTarget,
+		MinConfs:             minConfs,
+		SpendUnconfirmed:     p.SpendUnconfirmed,
+		MinHtlcMsat:          int64(p.MinHtlc),
+		RemoteMaxHtlcs:       uint32(p.RemoteMaxHtlcs),
+		FundingShim:          p.FundingShim,
+		SatPerVbyte:          uint64(p.SatPerVByte),
+		RemoteChanReserveSat: p.RemoteChanReserveSat,
+		CommitmentType:       p.CommitmentType,
+		ZeroConf:             p.ZeroConf,
+		ScidAlias:            p.ScidAlias,
+		BaseFee:              p.BaseFee,
+		FeeRate:              p.FeeRate,
+		UseBaseFee:           p.UseBaseFee,
+		UseFeeRate:           p.UseFeeRate,
+		FundMax:              p.FundMax,
+		Memo:                 p.Memo,
+		Outpoints:            p.Outpoints,
+		CloseAddress:         p.CloseAddress,
 	}
 }
 
@@ -1579,7 +1598,7 @@ func (h *HarnessTest) FundNumCoins(hn *node.HarnessNode, num int) {
 	const fundAmount = 1 * btcutil.SatoshiPerBitcoin
 
 	// Send out the outputs from the miner.
-	for i := 0; i < num; i++ {
+	for range num {
 		h.createAndSendOutput(
 			hn, fundAmount, lnrpc.AddressType_WITNESS_PUBKEY_HASH,
 		)
@@ -1792,8 +1811,9 @@ func (h *HarnessTest) CleanupForceClose(hn *node.HarnessNode) {
 	// of blocks to mine. This may end up mining more blocks than needed.
 	h.MineEmptyBlocks(node.DefaultCSV - 1)
 
-	// Assert there is one pending sweep.
-	h.AssertNumPendingSweeps(hn, 1)
+	// Assert there is at least one pending sweep. Anchor channels can also
+	// have an uneconomical anchor sweep request.
+	h.AssertAtLeastNumPendingSweeps(hn, 1)
 
 	// The node should now sweep the funds, clean up by mining the sweeping
 	// tx.
@@ -2370,7 +2390,8 @@ func (h *HarnessTest) SendCoins(a, b *node.HarnessNode,
 	return tx
 }
 
-// SendCoins sends all coins from node A to node B, returns the sending tx.
+// SendAllCoins sends all coins from node A to node B and returns the sending
+// transaction.
 func (h *HarnessTest) SendAllCoins(a, b *node.HarnessNode) *wire.MsgTx {
 	// Create an address for Bob receive the coins.
 	req := &lnrpc.NewAddressRequest{

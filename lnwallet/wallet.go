@@ -634,6 +634,33 @@ func (l *LightningWallet) LockedOutpoints() []*wire.OutPoint {
 	return outPoints
 }
 
+// ResolveOutputLeaser returns the optional output lease capability implemented
+// by a wallet controller. It traverses wallet adapters so the result reflects
+// the concrete controller rather than a wrapper's method set.
+func ResolveOutputLeaser(wallet WalletController) (
+	OutputLeaserWithOptions, bool) {
+
+	for {
+		leaser, ok := wallet.(OutputLeaserWithOptions)
+		if ok {
+			return leaser, true
+		}
+
+		wrapper, ok := wallet.(WalletControllerWrapper)
+		if !ok {
+			return nil, false
+		}
+
+		wallet = wrapper.UnwrapWalletController()
+	}
+}
+
+// UnwrapWalletController returns the base wallet controller wrapped by the
+// Lightning-aware wallet.
+func (l *LightningWallet) UnwrapWalletController() WalletController {
+	return l.WalletController
+}
+
 // ResetReservations reset the volatile wallet state which tracks all currently
 // active reservations.
 func (l *LightningWallet) ResetReservations() {
@@ -650,6 +677,9 @@ func (l *LightningWallet) ResetReservations() {
 // ActiveReservations returns a slice of all the currently active
 // (non-canceled) reservations.
 func (l *LightningWallet) ActiveReservations() []*ChannelReservation {
+	l.limboMtx.RLock()
+	defer l.limboMtx.RUnlock()
+
 	reservations := make([]*ChannelReservation, 0, len(l.fundingLimbo))
 	for _, reservation := range l.fundingLimbo {
 		reservations = append(reservations, reservation)
@@ -1834,7 +1864,8 @@ func (l *LightningWallet) signCommitTx(pendingReservation *ChannelReservation,
 		// transaction. We use the remote session as this is for the
 		// remote commitment transaction.
 		musigSessions := pendingReservation.musigSessions
-		partialSig, err := musigSessions.RemoteSession.SignCommit(
+		remoteSession := musigSessions.RemoteSession
+		partialSig, err := remoteSession.signCommitAndCleanup(
 			commitTx,
 		)
 		if err != nil {
@@ -2092,6 +2123,14 @@ func (l *LightningWallet) handleSingleContribution(req *addSingleContributionMsg
 	// ChannelAcceptor RPC, so this is necessary.
 	if !pendingReservation.validateReserveBounds() {
 		req.err <- fmt.Errorf("invalid reserve and dust bounds")
+		return
+	}
+
+	// Now that both reserves are known, make sure the channel the initiator
+	// is proposing could actually be used: at least one side must start out
+	// above its reserve.
+	if err := pendingReservation.validateInitialBalances(); err != nil {
+		req.err <- err
 		return
 	}
 

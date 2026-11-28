@@ -15,14 +15,18 @@ type readWriteTx struct {
 	db *db
 	tx *sql.Tx
 
-	// onCommit gets called upon commit.
-	onCommit func()
+	// onCommit holds the callbacks to run, in order, upon commit.
+	onCommit []func()
 
 	// active is true if the transaction hasn't been committed yet.
 	active bool
 
 	// locker is a pointer to the global db lock.
 	locker sync.Locker
+
+	// bucketIDs caches the ids of nested buckets looked up within this
+	// transaction.
+	bucketIDs *bucketIDCache
 }
 
 // newReadWriteTx creates an rw transaction using a connection from the
@@ -46,6 +50,12 @@ func newReadWriteTx(db *db, readOnly bool) (*readWriteTx, error) {
 	// be applied to the transaction as a whole. If possible, mark the
 	// transaction as read-only to make sure that potential programming
 	// errors cannot cause changes to the database.
+	//
+	// NOTE: Positive and negative bucket id cache entries only remain
+	// valid if all reads of the transaction observe one snapshot. Any
+	// isolation level used here must provide a stable snapshot for the
+	// lifetime of the transaction, as serializable and, in Postgres,
+	// repeatable read do.
 	tx, err := db.db.BeginTx(
 		context.Background(),
 		&sql.TxOptions{
@@ -59,10 +69,11 @@ func newReadWriteTx(db *db, readOnly bool) (*readWriteTx, error) {
 	}
 
 	return &readWriteTx{
-		db:     db,
-		tx:     tx,
-		active: true,
-		locker: locker,
+		db:        db,
+		tx:        tx,
+		active:    true,
+		locker:    locker,
+		bucketIDs: newBucketIDCache(),
 	}, nil
 }
 
@@ -126,6 +137,10 @@ func (tx *readWriteTx) CreateTopLevelBucket(key []byte) (
 // errors if the bucket can not be found or the key keys a single value
 // instead of a bucket.
 func (tx *readWriteTx) DeleteTopLevelBucket(key []byte) error {
+	// The delete cascades to all sub-buckets, so cached ids of any of them
+	// are no longer valid.
+	tx.bucketIDs.clear()
+
 	// Execute a cascading delete on the key.
 	result, err := tx.Exec(
 		"DELETE FROM "+tx.db.table+" WHERE key=$1 "+
@@ -156,8 +171,10 @@ func (tx *readWriteTx) Commit() error {
 
 	// Try committing the transaction.
 	err := tx.tx.Commit()
-	if err == nil && tx.onCommit != nil {
-		tx.onCommit()
+	if err == nil {
+		for _, cb := range tx.onCommit {
+			cb()
+		}
 	}
 
 	// Unlock the transaction regardless of the error result.
@@ -167,9 +184,10 @@ func (tx *readWriteTx) Commit() error {
 	return err
 }
 
-// OnCommit sets the commit callback (overriding if already set).
+// OnCommit adds a callback that's run once the transaction commits. Callbacks
+// run in the order they were added.
 func (tx *readWriteTx) OnCommit(cb func()) {
-	tx.onCommit = cb
+	tx.onCommit = append(tx.onCommit, cb)
 }
 
 // QueryRow executes a QueryRow call with a timeout context.

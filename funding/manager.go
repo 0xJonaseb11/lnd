@@ -108,7 +108,32 @@ const (
 	// can have. After this point, pending channel opens will start to be
 	// rejected.
 	pendingChansLimit = 50
+
+	// commitFeeConfTarget is the conf target we use when we need a fee
+	// rate for a commitment transaction. We target the near blocks so
+	// that we can execute a timely unilateral close if needed. It is
+	// shared by the outbound fee we pay and the bound we place on the
+	// fee rate an inbound initiator may impose, so the two can't drift
+	// apart; see maxRemoteCommitFeeRate.
+	commitFeeConfTarget = 3
+
+	// maxCommitFeeRateMultiplier is the multiple of our own commitment fee
+	// rate estimate that we'll tolerate as the initial fee rate of a
+	// channel opened by a remote peer. BOLT-02 requires that we fail a
+	// channel whose feerate_per_kw we consider "unreasonably large", but
+	// leaves the threshold up to each implementation. Both CLN and Eclair
+	// settle on 10x their own estimate, so we do the same.
+	maxCommitFeeRateMultiplier = 10
 )
+
+// minCommitFeeRateCap is the floor we place on the maximum commitment fee rate
+// we'll accept from a channel initiator. Our fee estimator can report a very
+// low rate on a quiet chain, or fall back to the relay fee entirely, and we
+// don't want that to make us reject a channel opened at a rate that's high
+// relative to our estimate yet perfectly sane in absolute terms. At 100
+// sat/vbyte a commitment transaction confirms under any realistic mempool
+// condition, so we never treat anything at or below it as unreasonable.
+var minCommitFeeRateCap = chainfee.SatPerKVByte(100 * 1000).FeePerKWeight()
 
 var (
 	// ErrFundingManagerShuttingDown is an error returned when attempting to
@@ -289,8 +314,8 @@ type InitFundingMsg struct {
 	PendingChanID PendingChanID
 
 	// ChannelType allows the caller to use an explicit channel type for the
-	// funding negotiation. This type will only be observed if BOTH sides
-	// support explicit channel type negotiation.
+	// funding negotiation. If unset, a default is selected from the
+	// features supported by both peers.
 	ChannelType *lnwire.ChannelType
 
 	// Memo is any arbitrary information we wish to store locally about the
@@ -342,6 +367,11 @@ type DevConfig struct {
 	// for the funding transaction to be confirmed before forgetting
 	// channels that aren't initiated by us.
 	MaxWaitNumBlocksFundingConf uint32
+
+	// AllowStaticRemoteKey allows opening and accepting new static remote
+	// key channels. Production nodes no longer do this, but integration
+	// tests still need such channels to cover the ones that exist.
+	AllowStaticRemoteKey bool
 }
 
 // Config defines the configuration for the FundingManager. All elements
@@ -538,7 +568,9 @@ type Config struct {
 	EnableUpfrontShutdown bool
 
 	// MaxAnchorsCommitFeeRate is the max commitment fee rate we'll use as
-	// the initiator for channels of the anchor type.
+	// the initiator for channels of the anchor type. A value below
+	// chainfee.FeePerKwFloor acts as the floor, as we never propose a
+	// commitment fee rate below it.
 	MaxAnchorsCommitFeeRate chainfee.SatPerKWeight
 
 	// DeleteAliasEdge allows the Manager to delete an alias channel edge
@@ -549,6 +581,9 @@ type Config struct {
 	// AliasManager is an implementation of the aliasHandler interface that
 	// abstracts away the handling of many alias functions.
 	AliasManager aliasHandler
+
+	// ValidatePeerAlias rejects an alias that names a different channel.
+	ValidatePeerAlias func(wire.OutPoint, lnwire.ShortChannelID) error
 
 	// IsSweeperOutpoint queries the sweeper store for successfully
 	// published sweeps. This is useful to decide for the internal wallet
@@ -843,6 +878,13 @@ func (f *Manager) rebroadcastFundingTx(c *chanstate.OpenChannel) {
 // selected by the caller, but if not, will be automatically selected.
 type PendingChanID = [32]byte
 
+// allowStaticRemoteKey returns true if this node may open or accept new
+// static remote key channels. Only the dev config of an integration build can
+// enable this, as production nodes leave the dev config nil.
+func (f *Manager) allowStaticRemoteKey() bool {
+	return f.cfg.Dev != nil && f.cfg.Dev.AllowStaticRemoteKey
+}
+
 // nextPendingChanID returns the next free pending channel ID to be used to
 // identify a particular future channel funding workflow.
 func (f *Manager) nextPendingChanID() PendingChanID {
@@ -940,6 +982,32 @@ func (c *chanIdentifier) setChanID(chanID lnwire.ChannelID) {
 // hasChanID returns true if the active channel ID has been set.
 func (c *chanIdentifier) hasChanID() bool {
 	return c.chanIDSet
+}
+
+// cleanupPendingChannel releases all in-memory and persisted state held for
+// a pending channel that will never be opened or announced. It is safe to
+// call more than once for the same channel: every step is idempotent.
+func (f *Manager) cleanupPendingChannel(chanPoint *wire.OutPoint,
+	chanID lnwire.ChannelID) {
+
+	// Close the local discovery signal so any channel_ready handler waiting
+	// on it is released rather than blocked until restart.
+	if signal, ok := f.localDiscoverySignals.LoadAndDelete(chanID); ok {
+		close(signal)
+	}
+
+	// Remove the initial forwarding policy; it is otherwise only deleted
+	// once the channel is announced.
+	if err := f.deleteInitialForwardingPolicy(chanID); err != nil {
+		log.Debugf("Unable to delete initial forwarding policy for "+
+			"chanID=%x: %v", chanID[:], err)
+	}
+
+	// Remove the channel opening state if one was persisted.
+	if err := f.deleteChannelOpeningState(chanPoint); err != nil {
+		log.Debugf("Unable to delete channel opening state for "+
+			"ChannelPoint(%v): %v", chanPoint, err)
+	}
 }
 
 // failFundingFlow will fail the active funding flow with the target peer,
@@ -1429,6 +1497,62 @@ func (f *Manager) ProcessFundingMsg(msg lnwire.Message, peer lnpeer.Peer) {
 	}
 }
 
+// maxRemoteCommitFeeRate returns the highest commitment fee rate we're willing
+// to accept from the initiator of an inbound channel. The bound scales with our
+// own view of the current network fee rate, but never drops below
+// minCommitFeeRateCap, so a low or stale estimate can't make us turn away
+// channels opened at an absolutely reasonable rate.
+func (f *Manager) maxRemoteCommitFeeRate() chainfee.SatPerKWeight {
+	// We use the same conf target we'd use for a channel we open
+	// ourselves, so that the bound tracks the rate we consider necessary
+	// for a timely unilateral close.
+	ourFeeRate, err := f.cfg.FeeEstimator.EstimateFeePerKW(
+		commitFeeConfTarget,
+	)
+	if err != nil {
+		// A fee estimate isn't essential here: without one we simply
+		// fall back to the absolute bound rather than failing an
+		// otherwise valid channel.
+		log.Warnf("Unable to estimate commitment fee rate, using "+
+			"static bound of %v: %v", minCommitFeeRateCap, err)
+
+		return minCommitFeeRateCap
+	}
+
+	maxFeeRate := ourFeeRate * maxCommitFeeRateMultiplier
+	if maxFeeRate < minCommitFeeRateCap {
+		return minCommitFeeRateCap
+	}
+
+	return maxFeeRate
+}
+
+// checkCommitFeeRate fails the funding flow if the commitment fee rate the
+// initiator proposed in open_channel is above the bound we derive from our
+// own fee estimate, as BOLT-02 requires. It reports whether the flow was
+// failed, and so whether the caller must return.
+//
+// The bound is consulted only after the caller's cheap admission checks have
+// passed, so a peer that is over its pending-channel limit can't drive fee
+// estimation work on the funding goroutine.
+func (f *Manager) checkCommitFeeRate(peer lnpeer.Peer, cid *chanIdentifier,
+	msg *lnwire.OpenChannel) bool {
+
+	commitFeeRate := chainfee.SatPerKWeight(msg.FeePerKiloWeight)
+	maxCommitFeeRate := f.maxRemoteCommitFeeRate()
+	if commitFeeRate <= maxCommitFeeRate {
+		return false
+	}
+
+	f.failFundingFlow(
+		peer, cid, lnwallet.ErrCommitFeeRateTooLarge(
+			commitFeeRate, maxCommitFeeRate,
+		),
+	)
+
+	return true
+}
+
 // fundeeProcessOpenChannel creates an initial 'ChannelReservation' within the
 // wallet, then responds to the source peer with an accept channel message
 // progressing the funding workflow.
@@ -1554,6 +1678,14 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		return
 	}
 
+	// Enforce BOLT-02: the receiver MUST fail the channel if it considers
+	// feerate_per_kw unreasonably large. The initiator pays the commitment
+	// fee out of its own balance, so an absurd rate burns most of the
+	// channel capacity before either party can use it.
+	if f.checkCommitFeeRate(peer, cid, msg) {
+		return
+	}
+
 	// We'll also reject any requests to create channels until we're fully
 	// synced to the network as we won't be able to properly validate the
 	// confirmation of the funding transaction.
@@ -1564,6 +1696,31 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		}
 		err := errors.New("Synchronizing blockchain")
 		f.failFundingFlow(peer, cid, err)
+		return
+	}
+
+	// Enforce BOLT-02: The funder MUST set the channel_type in
+	// open_channel. Reject if it's omitted.
+	if msg.ChannelType == nil {
+		f.failFundingFlow(peer, cid, lnwire.ErrChanTypeRequired)
+
+		return
+	}
+
+	// Reject a commitment fee rate below the floor that the channel state
+	// machine enforces for every later commitment. We can't raise the rate
+	// ourselves, as both sides need to construct the same commitment
+	// transactions. The floor applies to every commitment type, and the
+	// channel acceptor can't change the rate, so we check it before
+	// consulting the acceptor.
+	commitFeePerKw := chainfee.SatPerKWeight(msg.FeePerKiloWeight)
+	if commitFeePerKw < chainfee.FeePerKwFloor {
+		f.failFundingFlow(
+			peer, cid, lnwallet.ErrCommitFeeRateTooLow(
+				commitFeePerKw, chainfee.FeePerKwFloor,
+			),
+		)
+
 		return
 	}
 
@@ -1594,12 +1751,12 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 	// funds to the channel ourselves.
 	//
 	// Before we init the channel, we'll also check to see what commitment
-	// format we can use with this peer. This is dependent on *both* us and
-	// the remote peer are signaling the proper feature bit if we're using
-	// implicit negotiation, and simply the channel type sent over if we're
-	// using explicit negotiation.
+	// format we can use with this peer. This is dependent on the channel
+	// type sent by the funder and the feature bits both peers are
+	// signaling.
 	chanType, commitType, err := negotiateCommitmentType(
 		msg.ChannelType, peer.LocalFeatures(), peer.RemoteFeatures(),
+		f.allowStaticRemoteKey(),
 	)
 	if err != nil {
 		// TODO(roasbeef): should be using soft errors
@@ -1617,52 +1774,47 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		scidFeatureVal = true
 	}
 
-	var (
-		zeroConf bool
-		scid     bool
-	)
+	// Since we always negotiate an explicit channel type now, chanType is
+	// guaranteed to be non-nil.
+	//
+	// Check if the channel type includes the zero-conf or scid-alias bits.
+	featureVec := lnwire.RawFeatureVector(*chanType)
+	zeroConf := featureVec.IsSet(lnwire.ZeroConfRequired)
+	scid := featureVec.IsSet(lnwire.ScidAliasRequired)
 
-	// Only echo back a channel type in AcceptChannel if we actually used
-	// explicit negotiation above.
-	if chanType != nil {
-		// Check if the channel type includes the zero-conf or
-		// scid-alias bits.
-		featureVec := lnwire.RawFeatureVector(*chanType)
-		zeroConf = featureVec.IsSet(lnwire.ZeroConfRequired)
-		scid = featureVec.IsSet(lnwire.ScidAliasRequired)
+	// If the zero-conf channel type was negotiated, ensure that the
+	// acceptor allows it.
+	if zeroConf && !acceptorResp.ZeroConf {
+		// Fail the funding flow.
+		flowErr := fmt.Errorf("channel acceptor blocked zero-conf " +
+			"channel negotiation")
+		log.Errorf("Cancelling funding flow for %v based on channel "+
+			"acceptor response: %v", cid, flowErr)
+		f.failFundingFlow(peer, cid, flowErr)
 
-		// If the zero-conf channel type was negotiated, ensure that
-		// the acceptor allows it.
-		if zeroConf && !acceptorResp.ZeroConf {
+		return
+	}
+
+	// If the zero-conf channel type wasn't negotiated and the fundee still
+	// wants a zero-conf channel, perform more checks. Require that both
+	// sides have the scid-alias feature bit set. Commitment type
+	// negotiation has already restricted new channels to anchor or newer
+	// commitment types, so only the scid-alias feature needs checking
+	// here.
+	if !zeroConf && acceptorResp.ZeroConf {
+		if !scidFeatureVal {
 			// Fail the funding flow.
-			flowErr := fmt.Errorf("channel acceptor blocked " +
-				"zero-conf channel negotiation")
-			log.Errorf("Cancelling funding flow for %v based on "+
-				"channel acceptor response: %v", cid, flowErr)
+			flowErr := fmt.Errorf("scid-alias feature must be " +
+				"negotiated for zero-conf")
+			log.Errorf("Cancelling funding flow for zero-conf "+
+				"channel %v: %v", cid,
+				flowErr)
 			f.failFundingFlow(peer, cid, flowErr)
 			return
 		}
 
-		// If the zero-conf channel type wasn't negotiated and the
-		// fundee still wants a zero-conf channel, perform more checks.
-		// Require that both sides have the scid-alias feature bit set.
-		// We don't require anchors here - this is for compatibility
-		// with LDK.
-		if !zeroConf && acceptorResp.ZeroConf {
-			if !scidFeatureVal {
-				// Fail the funding flow.
-				flowErr := fmt.Errorf("scid-alias feature " +
-					"must be negotiated for zero-conf")
-				log.Errorf("Cancelling funding flow for "+
-					"zero-conf channel %v: %v", cid,
-					flowErr)
-				f.failFundingFlow(peer, cid, flowErr)
-				return
-			}
-
-			// Set zeroConf to true to enable the zero-conf flow.
-			zeroConf = true
-		}
+		// Set zeroConf to true to enable the zero-conf flow.
+		zeroConf = true
 	}
 
 	public := msg.ChannelFlags&lnwire.FFAnnounceChannel != 0
@@ -1713,7 +1865,7 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		NodeAddr:         peer.Address(),
 		LocalFundingAmt:  0,
 		RemoteFundingAmt: amt,
-		CommitFeePerKw:   chainfee.SatPerKWeight(msg.FeePerKiloWeight),
+		CommitFeePerKw:   commitFeePerKw,
 		FundingFeePerKw:  0,
 		PushMSat:         msg.PushAmount,
 		Flags:            msg.ChannelFlags,
@@ -1731,6 +1883,19 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		f.failFundingFlow(peer, cid, err)
 		return
 	}
+
+	// Until the reservation is added to activeReservations below, this
+	// function owns it and releases it when returning early.
+	reservationTracked := false
+	defer func() {
+		if reservationTracked {
+			return
+		}
+
+		if err := reservation.Cancel(); err != nil {
+			log.Errorf("Unable to cancel reservation: %v", err)
+		}
+	}()
 
 	log.Debugf("Initialized channel reservation: zeroConf=%v, psbt=%v, "+
 		"cannedShim=%v", reservation.IsZeroConf(),
@@ -1918,6 +2083,7 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		peer:              peer,
 	}
 	f.activeReservations[peerIDKey][msg.PendingChannelID] = resCtx
+	reservationTracked = true
 	f.resMtx.Unlock()
 
 	// Update the timestamp once the fundingOpenMsg has been handled.
@@ -2063,65 +2229,42 @@ func (f *Manager) funderProcessAcceptChannel(peer lnpeer.Peer,
 	// Create the channel identifier.
 	cid := newChanIdentifier(msg.PendingChannelID)
 
-	// Perform some basic validation of any custom TLV records included.
-	//
+	// Channel type in our reservation should never be nil since we always
+	// negotiate the channel type explicitly and fall back to the default
+	// only when the RPC caller does not request one.
+	if resCtx.channelType == nil {
+		err := errors.New("channel type not set by funder")
+		f.failFundingFlow(peer, cid, err)
+		return
+	}
+
+	// We'll want to quickly check that the ChannelType echoed by the
+	// channel request recipient matches what we proposed.
 	// TODO: Return errors as funding.Error to give context to remote peer?
-	if resCtx.channelType != nil {
-		// We'll want to quickly check that the ChannelType echoed by
-		// the channel request recipient matches what we proposed.
-		if msg.ChannelType == nil {
-			err := errors.New("explicit channel type not echoed " +
-				"back")
+	if msg.ChannelType == nil {
+		err := errors.New("explicit channel type not echoed back")
+		f.failFundingFlow(peer, cid, err)
+		return
+	}
+	proposedFeatures := lnwire.RawFeatureVector(*resCtx.channelType)
+	ackedFeatures := lnwire.RawFeatureVector(*msg.ChannelType)
+	if !proposedFeatures.Equals(&ackedFeatures) {
+		err := errors.New("channel type mismatch")
+		f.failFundingFlow(peer, cid, err)
+		return
+	}
+
+	// We'll want to do the same with the LeaseExpiry if one should be set.
+	if resCtx.reservation.LeaseExpiry() != 0 {
+		if msg.LeaseExpiry == nil {
+			err := errors.New("lease expiry not echoed back")
 			f.failFundingFlow(peer, cid, err)
 			return
 		}
-		proposedFeatures := lnwire.RawFeatureVector(*resCtx.channelType)
-		ackedFeatures := lnwire.RawFeatureVector(*msg.ChannelType)
-		if !proposedFeatures.Equals(&ackedFeatures) {
-			err := errors.New("channel type mismatch")
-			f.failFundingFlow(peer, cid, err)
-			return
-		}
+		if uint32(*msg.LeaseExpiry) !=
+			resCtx.reservation.LeaseExpiry() {
 
-		// We'll want to do the same with the LeaseExpiry if one should
-		// be set.
-		if resCtx.reservation.LeaseExpiry() != 0 {
-			if msg.LeaseExpiry == nil {
-				err := errors.New("lease expiry not echoed " +
-					"back")
-				f.failFundingFlow(peer, cid, err)
-				return
-			}
-			if uint32(*msg.LeaseExpiry) !=
-				resCtx.reservation.LeaseExpiry() {
-
-				err := errors.New("lease expiry mismatch")
-				f.failFundingFlow(peer, cid, err)
-				return
-			}
-		}
-	} else if msg.ChannelType != nil {
-		// The spec isn't too clear about whether it's okay to set the
-		// channel type in the accept_channel response if we didn't
-		// explicitly set it in the open_channel message. For now, we
-		// check that it's the same type we'd have arrived through
-		// implicit negotiation. If it's another type, we fail the flow.
-		_, implicitCommitType := implicitNegotiateCommitmentType(
-			peer.LocalFeatures(), peer.RemoteFeatures(),
-		)
-
-		_, negotiatedCommitType, err := negotiateCommitmentType(
-			msg.ChannelType, peer.LocalFeatures(),
-			peer.RemoteFeatures(),
-		)
-		if err != nil {
-			err := errors.New("received unexpected channel type")
-			f.failFundingFlow(peer, cid, err)
-			return
-		}
-
-		if implicitCommitType != negotiatedCommitType {
-			err := errors.New("negotiated unexpected channel type")
+			err := errors.New("lease expiry mismatch")
 			f.failFundingFlow(peer, cid, err)
 			return
 		}
@@ -2363,19 +2506,9 @@ func (f *Manager) waitForPsbt(intent *chanfunding.PsbtIntent,
 		// At this point, we'll see if there's an AuxFundingDesc we
 		// need to deliver so the funding process can continue
 		// properly.
-		auxFundingDesc, err := fn.MapOptionZ(
-			f.cfg.AuxFundingController,
-			func(c AuxFundingController) AuxFundingDescResult {
-				return c.DescFromPendingChanID(
-					cid.tempChanID,
-					lnwallet.NewAuxChanState(
-						resCtx.reservation.ChanState(),
-					),
-					resCtx.reservation.CommitmentKeyRings(),
-					true,
-				)
-			},
-		).Unpack()
+		auxFundingDesc, err := f.auxFundingDesc(
+			cid.tempChanID, resCtx.reservation,
+		)
 		if err != nil {
 			failFlow("error continuing PSBT flow", err)
 			return
@@ -2405,6 +2538,22 @@ func (f *Manager) waitForPsbt(intent *chanfunding.PsbtIntent,
 			cid.tempChanID)
 		return
 	}
+}
+
+// auxFundingDesc returns any aux funding descriptor for the pending channel.
+func (f *Manager) auxFundingDesc(pid PendingChanID,
+	reservation *lnwallet.ChannelReservation) (
+	fn.Option[lnwallet.AuxFundingDesc], error) {
+
+	return fn.MapOptionZ(
+		f.cfg.AuxFundingController,
+		func(c AuxFundingController) AuxFundingDescResult {
+			return c.DescFromPendingChanID(
+				pid, reservation.AuxChanState(),
+				reservation.CommitmentKeyRings(), true,
+			)
+		},
+	).Unpack()
 }
 
 // continueFundingAccept continues the channel funding flow once our
@@ -2552,17 +2701,9 @@ func (f *Manager) fundeeProcessFundingCreated(peer lnpeer.Peer,
 
 	// At this point, we'll see if there's an AuxFundingDesc we need to
 	// deliver so the funding process can continue properly.
-	auxFundingDesc, err := fn.MapOptionZ(
-		f.cfg.AuxFundingController,
-		func(c AuxFundingController) AuxFundingDescResult {
-			return c.DescFromPendingChanID(
-				cid.tempChanID, lnwallet.NewAuxChanState(
-					resCtx.reservation.ChanState(),
-				), resCtx.reservation.CommitmentKeyRings(),
-				true,
-			)
-		},
-	).Unpack()
+	auxFundingDesc, err := f.auxFundingDesc(
+		cid.tempChanID, resCtx.reservation,
+	)
 	if err != nil {
 		log.Errorf("error continuing PSBT flow: %v", err)
 		f.failFundingFlow(peer, cid, err)
@@ -2817,6 +2958,7 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 		partialSig, err := msg.PartialSig.UnwrapOrErrV(errNoPartialSig)
 		if err != nil {
 			f.failFundingFlow(peer, cid, err)
+			f.cleanupPendingChannel(fundingPoint, permChanID)
 
 			return
 		}
@@ -2829,6 +2971,7 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 		if err != nil {
 			log.Errorf("unable to parse signature: %v", err)
 			f.failFundingFlow(peer, cid, err)
+			f.cleanupPendingChannel(fundingPoint, permChanID)
 			return
 		}
 	}
@@ -2840,6 +2983,7 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 		log.Errorf("Unable to complete reservation sign "+
 			"complete: %v", err)
 		f.failFundingFlow(peer, cid, err)
+		f.cleanupPendingChannel(fundingPoint, permChanID)
 		return
 	}
 
@@ -2989,6 +3133,16 @@ func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
 		return fmt.Errorf("failed closing channel %v: %w",
 			c.FundingOutpoint, err)
 	}
+
+	// Release the discovery signal, the initial forwarding policy row and
+	// any channel opening state row; none of these are cleaned up by the
+	// happy announcement path anymore.
+	chanID := lnwire.NewChanIDFromOutPoint(c.FundingOutpoint)
+	f.cleanupPendingChannel(&c.FundingOutpoint, chanID)
+
+	// Release the channel_ready barrier too so no goroutine is left parked
+	// on this channel.
+	f.handleChannelReadyBarriers.Delete(chanID)
 
 	// Notify other subsystems about the funding timeout.
 	f.cfg.NotifyFundingTimeout(c.FundingOutpoint, c.IdentityPub)
@@ -3430,7 +3584,12 @@ func (f *Manager) handleFundingConfirmation(
 	// used.
 	err := f.cfg.Wallet.ValidateChannel(completeChan, confChannel.fundingTx)
 	if err != nil {
-		// TODO(roasbeef): delete chan state?
+		// The confirmed channel failed validation and will never
+		// be used, so release everything the funding flow pinned
+		// for it.
+		f.cleanupPendingChannel(&fundingPoint, chanID)
+		f.handleChannelReadyBarriers.Delete(chanID)
+
 		return fmt.Errorf("unable to validate channel: %w", err)
 	}
 
@@ -3670,7 +3829,7 @@ func (f *Manager) receivedChannelReady(node *btcec.PublicKey,
 
 	// If we haven't insert the next revocation point, we haven't finished
 	// processing the channel ready message.
-	if channel.RemoteNextRevocation == nil {
+	if channel.RemoteNextRevocation.IsNone() {
 		return false, nil
 	}
 
@@ -3707,6 +3866,16 @@ func (f *Manager) extractAnnounceParams(c *chanstate.OpenChannel) (
 	capacityMSat := lnwire.NewMSatFromSatoshis(c.Capacity)
 	if fwdMaxHTLC > capacityMSat {
 		fwdMaxHTLC = capacityMSat
+	}
+
+	// MinHTLCOut is our preference, not a constraint imposed by the
+	// peer. Do not let it raise the advertised minimum above the
+	// remote's maximum.
+	if fwdMinHTLC > fwdMaxHTLC {
+		log.Warnf("ChannelPoint(%v): capping advertised minimum HTLC "+
+			"from %v to %v", c.FundingOutpoint, fwdMinHTLC,
+			fwdMaxHTLC)
+		fwdMinHTLC = fwdMaxHTLC
 	}
 
 	return fwdMinHTLC, fwdMaxHTLC
@@ -4145,20 +4314,35 @@ func (f *Manager) handleChannelReady(peer lnpeer.Peer,
 		return
 	}
 
-	// If the RemoteNextRevocation is non-nil, then the channel has
+	// If the RemoteNextRevocation is set, then the channel has
 	// already been fully established and we've processed channel_ready
 	// for it at least once. We short-circuit inline to avoid redoing the
 	// heavy work in processChannelReady (DB writes, nonce generation,
 	// AddNewChannel) on every duplicate channel_ready the peer sends.
 	// Note that the happy path where the channel is actively being
 	// funded goes through the localDiscoverySignal branch above.
-	if channel.RemoteNextRevocation != nil {
+	if channel.RemoteNextRevocation.IsSome() {
 		// Even though we're ignoring the rest of the message, we
 		// still need to refresh the peer's alias if they negotiated
 		// the option_scid_alias feature and sent a (possibly updated)
 		// AliasScid. The peer may resend channel_ready to rotate or
 		// update their alias for invoice route hints.
 		if channel.NegotiatedAliasFeature() && msg.AliasScid != nil {
+			if f.cfg.ValidatePeerAlias != nil {
+				err := f.cfg.ValidatePeerAlias(
+					channel.FundingOutpoint, *msg.AliasScid,
+				)
+				if err != nil {
+					log.Errorf("rejecting peer "+
+						"alias: %v", err)
+					f.handleChannelReadyBarriers.Delete(
+						msg.ChanID,
+					)
+
+					return
+				}
+			}
+
 			err := f.cfg.AliasManager.PutPeerAlias(
 				chanID, *msg.AliasScid,
 			)
@@ -4187,6 +4371,102 @@ func (f *Manager) handleChannelReady(peer lnpeer.Peer,
 
 		f.processChannelReady(peer, msg)
 	}()
+}
+
+// handleChannelReadyAlias handles the alias fields of a channel_ready
+// message. It validates and stores the peer's alias, and creates a local alias
+// with a channel_ready reply when the channel doesn't have one yet. It returns
+// false when a step fails and channel_ready handling should stop.
+func (f *Manager) handleChannelReadyAlias(peer lnpeer.Peer,
+	channel *channeldb.OpenChannel, msg *lnwire.ChannelReady,
+	firstVerNonce *musig2.Nonces) bool {
+
+	chanID := msg.ChanID
+
+	if !channel.NegotiatedAliasFeature() {
+		return true
+	}
+
+	// If the AliasScid field is nil, we must fail out. We will most
+	// likely not be able to route through the peer.
+	if msg.AliasScid == nil {
+		log.Debugf("Consider closing ChannelID(%v), peer does not "+
+			"implement the option-scid-alias feature properly",
+			chanID)
+
+		return false
+	}
+
+	if f.cfg.ValidatePeerAlias != nil {
+		err := f.cfg.ValidatePeerAlias(
+			channel.FundingOutpoint, *msg.AliasScid,
+		)
+		if err != nil {
+			log.Errorf("rejecting peer alias: %v", err)
+			return false
+		}
+	}
+
+	// We'll store the AliasScid so that invoice creation can use it.
+	err := f.cfg.AliasManager.PutPeerAlias(chanID, *msg.AliasScid)
+	if err != nil {
+		log.Errorf("unable to store peer's alias: %v", err)
+		return false
+	}
+
+	// If we do not have an alias stored, we'll create one now. This is
+	// only used in the upgrade case where a user toggles the
+	// option-scid-alias feature-bit to on. We'll also send the
+	// channel_ready message here in case the link is created before
+	// sendChannelReady is called.
+	aliases := f.cfg.AliasManager.GetAliases(
+		channel.ShortChannelID,
+	)
+	if len(aliases) != 0 {
+		return true
+	}
+
+	// No aliases were found so we'll request and store an alias and use
+	// it in the channel_ready message.
+	alias, err := f.cfg.AliasManager.RequestAlias()
+	if err != nil {
+		log.Errorf("unable to request alias: %v", err)
+		return false
+	}
+
+	err = f.cfg.AliasManager.AddLocalAlias(
+		alias, channel.ShortChannelID, false, false,
+	)
+	if err != nil {
+		log.Errorf("unable to add local alias: %v", err)
+		return false
+	}
+
+	secondPoint, err := channel.SecondCommitmentPoint()
+	if err != nil {
+		log.Errorf("unable to fetch second commitment point: %v",
+			err)
+		return false
+	}
+
+	channelReadyMsg := lnwire.NewChannelReady(
+		chanID, secondPoint,
+	)
+	channelReadyMsg.AliasScid = &alias
+
+	if firstVerNonce != nil {
+		channelReadyMsg.NextLocalNonce = lnwire.SomeMusig2Nonce( //nolint:ll
+			firstVerNonce.PubNonce,
+		)
+	}
+
+	err = peer.SendMessage(true, channelReadyMsg)
+	if err != nil {
+		log.Errorf("unable to send channel_ready: %v", err)
+		return false
+	}
+
+	return true
 }
 
 // processChannelReady completes the channel_ready handling after any required
@@ -4225,6 +4505,15 @@ func (f *Manager) processChannelReady(peer lnpeer.Peer,
 		return
 	}
 
+	// A closed discovery signal also wakes waiters during funding cleanup.
+	// Only a channel marked open may proceed with channel_ready.
+	if channel.IsPending {
+		log.Debugf("Ignoring channel_ready for pending ChannelID(%v)",
+			chanID)
+
+		return
+	}
+
 	// If this is a taproot channel, then we can generate the set of nonces
 	// the remote party needs to send the next remote commitment here.
 	var firstVerNonce *musig2.Nonces
@@ -4243,78 +4532,11 @@ func (f *Manager) processChannelReady(peer lnpeer.Peer,
 	// call to InsertNextRevocation in case the call to PutPeerAlias fails.
 	// If it were to fail on the first call to processChannelReady, we
 	// wouldn't want the channel to be usable yet.
-	if channel.NegotiatedAliasFeature() {
-		// If the AliasScid field is nil, we must fail out. We will
-		// most likely not be able to route through the peer.
-		if msg.AliasScid == nil {
-			log.Debugf("Consider closing ChannelID(%v), peer "+
-				"does not implement the option-scid-alias "+
-				"feature properly", chanID)
-			return
-		}
-
-		// We'll store the AliasScid so that invoice creation can use
-		// it.
-		err = f.cfg.AliasManager.PutPeerAlias(chanID, *msg.AliasScid)
-		if err != nil {
-			log.Errorf("unable to store peer's alias: %v", err)
-			return
-		}
-
-		// If we do not have an alias stored, we'll create one now.
-		// This is only used in the upgrade case where a user toggles
-		// the option-scid-alias feature-bit to on. We'll also send the
-		// channel_ready message here in case the link is created
-		// before sendChannelReady is called.
-		aliases := f.cfg.AliasManager.GetAliases(
-			channel.ShortChannelID,
-		)
-		if len(aliases) == 0 {
-			// No aliases were found so we'll request and store an
-			// alias and use it in the channel_ready message.
-			alias, err := f.cfg.AliasManager.RequestAlias()
-			if err != nil {
-				log.Errorf("unable to request alias: %v", err)
-				return
-			}
-
-			err = f.cfg.AliasManager.AddLocalAlias(
-				alias, channel.ShortChannelID, false, false,
-			)
-			if err != nil {
-				log.Errorf("unable to add local alias: %v",
-					err)
-				return
-			}
-
-			secondPoint, err := channel.SecondCommitmentPoint()
-			if err != nil {
-				log.Errorf("unable to fetch second "+
-					"commitment point: %v", err)
-				return
-			}
-
-			channelReadyMsg := lnwire.NewChannelReady(
-				chanID, secondPoint,
-			)
-			channelReadyMsg.AliasScid = &alias
-
-			if firstVerNonce != nil {
-				channelReadyMsg.NextLocalNonce = lnwire.SomeMusig2Nonce( //nolint:ll
-					firstVerNonce.PubNonce,
-				)
-			}
-
-			err = peer.SendMessage(true, channelReadyMsg)
-			if err != nil {
-				log.Errorf("unable to send channel_ready: %v",
-					err)
-				return
-			}
-		}
+	if !f.handleChannelReadyAlias(peer, channel, msg, firstVerNonce) {
+		return
 	}
 
-	// If the RemoteNextRevocation is non-nil, it means that we have
+	// If the RemoteNextRevocation is set, it means that we have
 	// already processed channelReady for this channel, so ignore. This
 	// check is after the alias logic so we store the peer's most recent
 	// alias. The spec requires us to validate that subsequent
@@ -4323,7 +4545,7 @@ func (f *Manager) processChannelReady(peer lnpeer.Peer,
 	// ignoring it. We are, however, required to *send* the same per
 	// commitment point, since another pedantic implementation might
 	// verify it.
-	if channel.RemoteNextRevocation != nil {
+	if channel.RemoteNextRevocation.IsSome() {
 		log.Infof("Received duplicate channelReady for "+
 			"ChannelID(%v), ignoring.", chanID)
 		return
@@ -4390,7 +4612,7 @@ func (f *Manager) processChannelReady(peer lnpeer.Peer,
 	// need to create the next commitment state for the remote party. So
 	// we'll insert that into the channel now before passing it along to
 	// other sub-systems.
-	err = channel.InsertNextRevocation(msg.NextPerCommitmentPoint)
+	err = channel.InsertNextRevocation(*msg.NextPerCommitmentPoint)
 	if err != nil {
 		log.Errorf("unable to insert next commitment point: %v", err)
 		return
@@ -4981,12 +5203,12 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 	// wallet doesn't have enough funds to commit to this channel, then the
 	// request will fail, and be aborted.
 	//
-	// Before we init the channel, we'll also check to see what commitment
-	// format we can use with this peer. This is dependent on *both* us and
-	// the remote peer are signaling the proper feature bit.
+	// Before initializing the reservation, validate the caller-requested
+	// channel type or select a default from the peers' mutually supported
+	// commitment features.
 	chanType, commitType, err := negotiateCommitmentType(
 		msg.ChannelType, msg.Peer.LocalFeatures(),
-		msg.Peer.RemoteFeatures(),
+		msg.Peer.RemoteFeatures(), f.allowStaticRemoteKey(),
 	)
 	if err != nil {
 		log.Errorf("channel type negotiation failed: %v", err)
@@ -4994,28 +5216,23 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 		return
 	}
 
-	var (
-		zeroConf bool
-		scid     bool
-	)
+	// Since we always negotiate an explicit channel type now, chanType is
+	// guaranteed to be non-nil.
+	//
+	// Check if the returned chanType includes either the zero-conf or
+	// scid-alias bits.
+	featureVec := lnwire.RawFeatureVector(*chanType)
+	zeroConf := featureVec.IsSet(lnwire.ZeroConfRequired)
+	scid := featureVec.IsSet(lnwire.ScidAliasRequired)
 
-	if chanType != nil {
-		// Check if the returned chanType includes either the zero-conf
-		// or scid-alias bits.
-		featureVec := lnwire.RawFeatureVector(*chanType)
-		zeroConf = featureVec.IsSet(lnwire.ZeroConfRequired)
-		scid = featureVec.IsSet(lnwire.ScidAliasRequired)
+	// The option-scid-alias channel type for a public channel is disallowed
+	if scid && !msg.Private {
+		err = fmt.Errorf("option-scid-alias chantype for public " +
+			"channel")
+		log.Error(err)
+		msg.Err <- err
 
-		// The option-scid-alias channel type for a public channel is
-		// disallowed.
-		if scid && !msg.Private {
-			err = fmt.Errorf("option-scid-alias chantype for " +
-				"public channel")
-			log.Error(err)
-			msg.Err <- err
-
-			return
-		}
+		return
 	}
 
 	// The current variant of taproot channels can only be used with
@@ -5029,10 +5246,12 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 	}
 
 	// First, we'll query the fee estimator for a fee that should get the
-	// commitment transaction confirmed by the next few blocks (conf target
-	// of 3). We target the near blocks here to ensure that we'll be able
-	// to execute a timely unilateral channel closure if needed.
-	commitFeePerKw, err := f.cfg.FeeEstimator.EstimateFeePerKW(3)
+	// commitment transaction confirmed by the next few blocks. We target
+	// the near blocks here to ensure that we'll be able to execute a
+	// timely unilateral channel closure if needed.
+	commitFeePerKw, err := f.cfg.FeeEstimator.EstimateFeePerKW(
+		commitFeeConfTarget,
+	)
 	if err != nil {
 		msg.Err <- err
 		return
@@ -5045,6 +5264,10 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 
 		commitFeePerKw = f.cfg.MaxAnchorsCommitFeeRate
 	}
+
+	// Never propose a commitment fee rate below the floor, as our peer
+	// would reject it. The floor takes precedence over a lower anchor cap.
+	commitFeePerKw = max(commitFeePerKw, chainfee.FeePerKwFloor)
 
 	var scidFeatureVal bool
 	if hasFeatures(

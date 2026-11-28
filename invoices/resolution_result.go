@@ -121,9 +121,17 @@ const (
 	// hash/preimage pairs were invalid for at least one HTLC in the set.
 	ResultAmpReconstruction
 
+	// ResultHtlcSetExpiryTooSoon is returned when an accepted HTLC can no
+	// longer safely settle at the height when its set becomes complete.
+	ResultHtlcSetExpiryTooSoon
+
 	// ExternalValidationFailed is returned when the external validation
 	// failed.
 	ExternalValidationFailed
+
+	// ResultInvoiceInterceptorError is returned when the invoice HTLC
+	// interceptor returns an error.
+	ResultInvoiceInterceptorError
 )
 
 // String returns a string representation of the result.
@@ -193,8 +201,14 @@ func (f FailResolutionResult) FailureString() string {
 	case ResultAmpReconstruction:
 		return "amp reconstruction failed"
 
+	case ResultHtlcSetExpiryTooSoon:
+		return "htlc set contains an expiry that is too soon"
+
 	case ExternalValidationFailed:
 		return "external validation failed"
+
+	case ResultInvoiceInterceptorError:
+		return "invoice interceptor failed"
 
 	default:
 		return "unknown failure resolution result"
@@ -210,6 +224,7 @@ func (f FailResolutionResult) IsSetFailure() bool {
 		ResultHtlcSetTotalTooLow,
 		ResultHtlcSetTotalMismatch,
 		ResultHtlcSetOverpayment,
+		ResultHtlcSetExpiryTooSoon,
 		ExternalValidationFailed:
 
 		return true

@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -28,6 +29,9 @@ import (
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/record"
+	"github.com/lightningnetwork/lnd/sweep"
+	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -626,6 +630,97 @@ func TestChannelArbitratorRemoteForceClose(t *testing.T) {
 	}
 }
 
+// TestDanglingPreimageActions verifies that a known preimage settles a
+// dangling outgoing HTLC regardless of which valid commitment confirms.
+func TestDanglingPreimageActions(t *testing.T) {
+	t.Parallel()
+
+	preimage := lntypes.Preimage{4, 5, 6}
+	payHash := preimage.Hash()
+	danglingHTLC := channeldb.HTLC{
+		Incoming:    false,
+		HtlcIndex:   77,
+		RHash:       payHash,
+		OutputIndex: 0,
+	}
+	htlcSets := map[HtlcSetKey][]channeldb.HTLC{
+		LocalHtlcSet:         {},
+		RemoteHtlcSet:        {danglingHTLC},
+		RemotePendingHtlcSet: {},
+	}
+
+	tests := []struct {
+		name      string
+		trigger   transitionTrigger
+		confirmed HtlcSetKey
+	}{
+		{
+			name:      "local commitment",
+			trigger:   localCloseTrigger,
+			confirmed: LocalHtlcSet,
+		},
+		{
+			name:      "remote pending commitment",
+			trigger:   remoteCloseTrigger,
+			confirmed: RemotePendingHtlcSet,
+		},
+	}
+
+	log := &mockArbitratorLog{
+		state:     StateDefault,
+		newStates: make(chan ArbitratorState, 5),
+	}
+	ctx, err := createTestChannelArbitrator(t, log)
+	require.NoError(t, err)
+
+	preimageDB := newMockWitnessBeacon()
+	preimageDB.lookupPreimage[payHash] = preimage
+	ctx.chanArb.cfg.PreimageDB = preimageDB
+	shortChanID := lnwire.NewShortChanIDFromInt(44)
+	ctx.chanArb.cfg.ShortChanID = shortChanID
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var response ResolutionMsg
+			ctx.chanArb.cfg.DeliverResolutionMsg = func(
+				msgs ...ResolutionMsg) error {
+
+				require.Len(t, msgs, 1)
+				response = msgs[0]
+
+				return nil
+			}
+
+			commitSet := CommitSet{
+				ConfCommitKey: fn.Some(test.confirmed),
+				HtlcSets:      htlcSets,
+			}
+			actions, err := ctx.chanArb.constructChainActions(
+				&commitSet, 0, test.trigger,
+			)
+			require.NoError(t, err)
+			require.Equal(
+				t, []channeldb.HTLC{danglingHTLC},
+				actions[HtlcSettleDanglingAction],
+			)
+			require.Empty(t, actions[HtlcFailDanglingAction])
+
+			err = ctx.chanArb.settleForwards(
+				actions[HtlcSettleDanglingAction],
+			)
+			require.NoError(t, err)
+			require.Equal(t, shortChanID, response.SourceChan)
+			require.Equal(
+				t, danglingHTLC.HtlcIndex, response.HtlcIndex,
+			)
+			require.Equal(
+				t, (*[32]byte)(&preimage), response.PreImage,
+			)
+			require.Nil(t, response.Failure)
+		})
+	}
+}
+
 // TestChannelArbitratorLocalForceClose tests that the ChannelArbitrator goes
 // through the expected states in case we request it to force close the channel,
 // and the local force close event is observed in chain.
@@ -1037,6 +1132,23 @@ func TestChannelArbitratorLocalForceClosePendingHtlc(t *testing.T) {
 		StateContractClosed,
 		StateWaitingFullResolution,
 	)
+
+	// Now that the commitment confirmed we cancel the upstream HTLCs of
+	// all outgoing dust HTLCs on it back once more. The outgoing dust HTLC
+	// was already failed before the confirmation, so this is a duplicate,
+	// which the switch processes idempotently. We have to fail dust HTLCs
+	// here as well because an HTLC which is only dust on the commitment
+	// that ends up confirming cannot be detected any earlier.
+	select {
+	case msgs := <-chanArbCtx.resolutions:
+		require.Len(t, msgs, 1)
+		require.EqualValues(
+			t, outgoingDustHtlc.HtlcIndex, msgs[0].HtlcIndex,
+		)
+
+	case <-time.After(defaultTimeout):
+		t.Fatalf("resolution msgs not sent")
+	}
 
 	// We'll grab the old notifier here as our resolvers are still holding
 	// a reference to this instance, and a new one will be created when we
@@ -2075,6 +2187,458 @@ func TestChannelArbitratorDanglingCommitForceClose(t *testing.T) {
 	}
 }
 
+// TestChannelArbitratorDustOnConfirmedCommit tests that the upstream HTLC of
+// an outgoing HTLC which is only dust on the commitment that ends up
+// confirming is still canceled back. Here the HTLC has an output on our local
+// commitment, but is trimmed on the remote one, so it cannot be classified as
+// dust before the remote commitment confirms.
+func TestChannelArbitratorDustOnConfirmedCommit(t *testing.T) {
+	t.Parallel()
+
+	arbLog := &mockArbitratorLog{
+		state:     StateDefault,
+		newStates: make(chan ArbitratorState, 5),
+		resolvers: make(map[ContractResolver]struct{}),
+	}
+
+	chanArbCtx, err := createTestChannelArbitrator(t, arbLog)
+	require.NoError(t, err)
+
+	chanArb := chanArbCtx.chanArb
+	require.NoError(t, chanArb.Start(nil, newBeatFromHeight(0)))
+	t.Cleanup(chanArbCtx.CleanUp)
+
+	chanArb.UpdateContractSignals(&ContractSignals{
+		ShortChanID: lnwire.ShortChannelID{},
+	})
+
+	// The HTLC has an output on our local commitment, but it is trimmed on
+	// the commitment of the remote party.
+	const htlcIndex = 99
+	liveHTLC := channeldb.HTLC{
+		Incoming:      false,
+		Amt:           10000,
+		HtlcIndex:     htlcIndex,
+		RefundTimeout: 10,
+		OutputIndex:   0,
+	}
+	dustHTLC := liveHTLC
+	dustHTLC.OutputIndex = -1
+	broadcastHeight := liveHTLC.RefundTimeout -
+		chanArb.cfg.OutgoingBroadcastDelta
+
+	chanArb.notifyContractUpdate(&ContractUpdate{
+		HtlcKey: LocalHtlcSet,
+		Htlcs:   []channeldb.HTLC{liveHTLC},
+	})
+	chanArb.notifyContractUpdate(&ContractUpdate{
+		HtlcKey: RemoteHtlcSet,
+		Htlcs:   []channeldb.HTLC{dustHTLC},
+	})
+
+	// Mine up to the broadcast cut off of the HTLC, which makes the
+	// arbitrator go on chain to time the HTLC out.
+	beat := newBeatFromHeight(int32(broadcastHeight))
+	chanArbCtx.chanArb.BlockbeatChan <- beat
+
+	chanArbCtx.AssertStateTransitions(
+		StateBroadcastCommit,
+		StateCommitmentBroadcasted,
+	)
+
+	// The HTLC is not dust on our local commitment, so it must not be
+	// canceled back before we know which commitment confirmed.
+	select {
+	case msgs := <-chanArbCtx.resolutions:
+		t.Fatalf("htlc canceled back before confirmation: %v", msgs)
+
+	case <-time.After(time.Second):
+	}
+
+	// Now the commitment of the remote party confirms, the one on which
+	// the HTLC is dust. There is no output to resolve on chain, so the
+	// incoming HTLC has to be failed back now.
+	closeTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{},
+			Witness:          [][]byte{{0x9}},
+		}},
+	}
+
+	//nolint:ll
+	uniCloseInfo := &LocalUnilateralCloseInfo{
+		SpendDetail: &chainntnfs.SpendDetail{
+			SpendingHeight: int32(broadcastHeight),
+		},
+		LocalForceCloseSummary: &lnwallet.LocalForceCloseSummary{
+			CloseTx: closeTx,
+			ContractResolutions: fn.Some(lnwallet.ContractResolutions{
+				HtlcResolutions: &lnwallet.HtlcResolutions{},
+			}),
+		},
+		ChannelCloseSummary: &channeldb.ChannelCloseSummary{},
+		CommitSet: CommitSet{
+			ConfCommitKey: fn.Some(RemoteHtlcSet),
+			HtlcSets: map[HtlcSetKey][]channeldb.HTLC{
+				LocalHtlcSet:  {liveHTLC},
+				RemoteHtlcSet: {dustHTLC},
+			},
+		},
+	}
+
+	chanArb.cfg.ChainEvents.LocalUnilateralClosure <- uniCloseInfo
+
+	chanArbCtx.AssertStateTransitions(
+		StateContractClosed,
+		StateWaitingFullResolution,
+	)
+
+	select {
+	case msgs := <-chanArbCtx.resolutions:
+		require.Len(t, msgs, 1)
+		require.EqualValues(t, htlcIndex, msgs[0].HtlcIndex)
+
+	case <-time.After(defaultTimeout):
+		t.Fatalf("resolution msgs not sent")
+	}
+
+	chanArbCtx.receiveBlockbeat(int(broadcastHeight + 1))
+}
+
+// TestCheckRemoteDanglingActionsDustDivergence tests that a dangling outgoing
+// HTLC which is dust on one of the remote commitments but has an output on the
+// other one is handled consistently.
+func TestCheckRemoteDanglingActionsDustDivergence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		heightHint = 100
+		htlcIndex  = 3
+	)
+
+	// The HTLC is close enough to its expiry that we would go on chain for
+	// it, which is what makes checkRemoteDanglingActions consider it in the
+	// first place.
+	newHTLC := func(outputIndex int32) channeldb.HTLC {
+		return channeldb.HTLC{
+			HtlcIndex:     htlcIndex,
+			RefundTimeout: heightHint,
+			OutputIndex:   outputIndex,
+			Amt:           lnwire.NewMSatFromSatoshis(1000),
+		}
+	}
+
+	// dustHTLC has been trimmed on the commitment it is part of, while
+	// liveHTLC has an actual output on it.
+	dustHTLC := newHTLC(-1)
+	liveHTLC := newHTLC(0)
+
+	tests := []struct {
+		name         string
+		remote       channeldb.HTLC
+		pending      channeldb.HTLC
+		expectAction ChainAction
+	}{
+		{
+			name:         "dust on both commitments",
+			remote:       dustHTLC,
+			pending:      dustHTLC,
+			expectAction: HtlcFailDustAction,
+		},
+		{
+			name:         "live on both commitments",
+			remote:       liveHTLC,
+			pending:      newHTLC(1),
+			expectAction: HtlcFailDanglingAction,
+		},
+		{
+			name:         "dust on the pending commitment only",
+			remote:       liveHTLC,
+			pending:      dustHTLC,
+			expectAction: HtlcFailDanglingAction,
+		},
+		{
+			name:         "dust on the remote commitment only",
+			remote:       dustHTLC,
+			pending:      liveHTLC,
+			expectAction: HtlcFailDanglingAction,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			chanArbCtx, err := createTestChannelArbitrator(
+				t, &mockArbitratorLog{state: StateDefault},
+			)
+			require.NoError(t, err)
+
+			chanArb := chanArbCtx.chanArb
+
+			activeHTLCs := map[HtlcSetKey]htlcSet{
+				LocalHtlcSet: newHtlcSet(nil),
+				RemoteHtlcSet: newHtlcSet(
+					[]channeldb.HTLC{test.remote},
+				),
+				RemotePendingHtlcSet: newHtlcSet(
+					[]channeldb.HTLC{test.pending},
+				),
+			}
+
+			liveOnRemote := fn.NewSet[uint64]()
+			if test.remote.OutputIndex >= 0 {
+				liveOnRemote.Add(test.remote.HtlcIndex)
+			}
+			if test.pending.OutputIndex >= 0 {
+				liveOnRemote.Add(test.pending.HtlcIndex)
+			}
+
+			actions := chanArb.checkRemoteDanglingActions(
+				heightHint, activeHTLCs, liveOnRemote,
+				false,
+			)
+
+			require.Len(t, actions, 1)
+			require.Len(t, actions[test.expectAction], 1)
+			require.Equal(
+				t, uint64(htlcIndex),
+				actions[test.expectAction][0].HtlcIndex,
+			)
+		})
+	}
+}
+
+// TestChannelArbitratorDustPendingCommitConfirms tests that the upstream HTLC
+// of a dangling outgoing HTLC which is only dust on the remote pending
+// commitment is still canceled back once that commitment confirms.
+func TestChannelArbitratorDustPendingCommitConfirms(t *testing.T) {
+	t.Parallel()
+
+	arbLog := &mockArbitratorLog{
+		state:     StateDefault,
+		newStates: make(chan ArbitratorState, 5),
+		resolvers: make(map[ContractResolver]struct{}),
+	}
+
+	chanArbCtx, err := createTestChannelArbitrator(t, arbLog)
+	require.NoError(t, err)
+
+	chanArb := chanArbCtx.chanArb
+	require.NoError(t, chanArb.Start(nil, newBeatFromHeight(0)))
+	t.Cleanup(chanArbCtx.CleanUp)
+
+	chanArb.UpdateContractSignals(&ContractSignals{
+		ShortChanID: lnwire.ShortChannelID{},
+	})
+
+	// The HTLC only exists on the remote commitments. It has an output on
+	// the remote commitment, but a fee update trimmed it on the remote
+	// pending commitment.
+	const htlcIndex = 99
+	liveHTLC := channeldb.HTLC{
+		Incoming:      false,
+		Amt:           10000,
+		HtlcIndex:     htlcIndex,
+		RefundTimeout: 10,
+		OutputIndex:   0,
+	}
+	dustHTLC := liveHTLC
+	dustHTLC.OutputIndex = -1
+	broadcastHeight := liveHTLC.RefundTimeout -
+		chanArb.cfg.OutgoingBroadcastDelta
+
+	chanArb.notifyContractUpdate(&ContractUpdate{
+		HtlcKey: RemoteHtlcSet,
+		Htlcs:   []channeldb.HTLC{liveHTLC},
+	})
+	chanArb.notifyContractUpdate(&ContractUpdate{
+		HtlcKey: RemotePendingHtlcSet,
+		Htlcs:   []channeldb.HTLC{dustHTLC},
+	})
+
+	// Mine up to the broadcast cut off of the HTLC, which makes the
+	// arbitrator go on chain to cancel the incoming HTLC back.
+	beat := newBeatFromHeight(int32(broadcastHeight))
+	chanArbCtx.chanArb.BlockbeatChan <- beat
+
+	chanArbCtx.AssertStateTransitions(
+		StateBroadcastCommit,
+		StateCommitmentBroadcasted,
+	)
+
+	select {
+	case msgs := <-chanArbCtx.resolutions:
+		t.Fatalf("htlc canceled back before confirmation: %v", msgs)
+	case <-time.After(time.Second):
+	}
+
+	// Now the remote pending commitment confirms, the one on which the
+	// HTLC is dust. The incoming HTLC has to be failed back now.
+	closeTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{},
+			Witness:          [][]byte{{0x9}},
+		}},
+	}
+
+	//nolint:ll
+	uniCloseInfo := &LocalUnilateralCloseInfo{
+		SpendDetail: &chainntnfs.SpendDetail{
+			SpendingHeight: int32(broadcastHeight),
+		},
+		LocalForceCloseSummary: &lnwallet.LocalForceCloseSummary{
+			CloseTx: closeTx,
+			ContractResolutions: fn.Some(lnwallet.ContractResolutions{
+				HtlcResolutions: &lnwallet.HtlcResolutions{},
+			}),
+		},
+		ChannelCloseSummary: &channeldb.ChannelCloseSummary{},
+		CommitSet: CommitSet{
+			ConfCommitKey: fn.Some(RemotePendingHtlcSet),
+			HtlcSets: map[HtlcSetKey][]channeldb.HTLC{
+				RemoteHtlcSet:        {liveHTLC},
+				RemotePendingHtlcSet: {dustHTLC},
+			},
+		},
+	}
+
+	chanArb.cfg.ChainEvents.LocalUnilateralClosure <- uniCloseInfo
+
+	chanArbCtx.AssertStateTransitions(
+		StateContractClosed,
+		StateWaitingFullResolution,
+	)
+
+	select {
+	case msgs := <-chanArbCtx.resolutions:
+		require.Len(t, msgs, 1)
+		require.EqualValues(t, htlcIndex, msgs[0].HtlcIndex)
+
+	case <-time.After(defaultTimeout):
+		t.Fatalf("resolution msgs not sent")
+	}
+
+	chanArbCtx.receiveBlockbeat(int(broadcastHeight + 1))
+}
+
+// TestChannelArbitratorDustOnLocalLiveOnRemote tests that an outgoing HTLC
+// which is dust on our local commitment, but still has an output on a remote
+// commitment, is not canceled back before a commitment confirmed.
+func TestChannelArbitratorDustOnLocalLiveOnRemote(t *testing.T) {
+	t.Parallel()
+
+	arbLog := &mockArbitratorLog{
+		state:     StateDefault,
+		newStates: make(chan ArbitratorState, 5),
+		resolvers: make(map[ContractResolver]struct{}),
+	}
+
+	chanArbCtx, err := createTestChannelArbitrator(t, arbLog)
+	require.NoError(t, err)
+
+	chanArb := chanArbCtx.chanArb
+	require.NoError(t, chanArb.Start(nil, newBeatFromHeight(0)))
+	t.Cleanup(chanArbCtx.CleanUp)
+
+	chanArb.UpdateContractSignals(&ContractSignals{
+		ShortChanID: lnwire.ShortChannelID{},
+	})
+
+	// The HTLC is trimmed on our local commitment, but it has an output on
+	// the commitment of the remote party, for example because we lowered
+	// the fee rate and the remote party revoked its old commitment but has
+	// not sent the corresponding commitment signature yet.
+	const htlcIndex = 99
+	dustHTLC := channeldb.HTLC{
+		Incoming:      false,
+		Amt:           10000,
+		HtlcIndex:     htlcIndex,
+		RefundTimeout: 10,
+		OutputIndex:   -1,
+	}
+	liveHTLC := dustHTLC
+	liveHTLC.OutputIndex = 0
+	broadcastHeight := dustHTLC.RefundTimeout -
+		chanArb.cfg.OutgoingBroadcastDelta
+
+	chanArb.notifyContractUpdate(&ContractUpdate{
+		HtlcKey: LocalHtlcSet,
+		Htlcs:   []channeldb.HTLC{dustHTLC},
+	})
+	chanArb.notifyContractUpdate(&ContractUpdate{
+		HtlcKey: RemoteHtlcSet,
+		Htlcs:   []channeldb.HTLC{liveHTLC},
+	})
+
+	// Mine up to the broadcast cut off of the HTLC, which makes the
+	// arbitrator go on chain.
+	beat := newBeatFromHeight(int32(broadcastHeight))
+	chanArbCtx.chanArb.BlockbeatChan <- beat
+
+	chanArbCtx.AssertStateTransitions(
+		StateBroadcastCommit,
+		StateCommitmentBroadcasted,
+	)
+
+	// The HTLC must not be canceled back although it is dust on our local
+	// commitment.
+	select {
+	case msgs := <-chanArbCtx.resolutions:
+		t.Fatalf("dust htlc canceled back: %v", msgs)
+
+	case <-time.After(time.Second):
+	}
+
+	// Now our local commitment confirms, on which the HTLC is dust.
+	// The incoming HTLC has to be failed back now.
+	closeTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{},
+			Witness:          [][]byte{{0x9}},
+		}},
+	}
+
+	//nolint:ll
+	uniCloseInfo := &LocalUnilateralCloseInfo{
+		SpendDetail: &chainntnfs.SpendDetail{
+			SpendingHeight: int32(broadcastHeight),
+		},
+		LocalForceCloseSummary: &lnwallet.LocalForceCloseSummary{
+			CloseTx: closeTx,
+			ContractResolutions: fn.Some(lnwallet.ContractResolutions{
+				HtlcResolutions: &lnwallet.HtlcResolutions{},
+			}),
+		},
+		ChannelCloseSummary: &channeldb.ChannelCloseSummary{},
+		CommitSet: CommitSet{
+			ConfCommitKey: fn.Some(LocalHtlcSet),
+			HtlcSets: map[HtlcSetKey][]channeldb.HTLC{
+				LocalHtlcSet:  {dustHTLC},
+				RemoteHtlcSet: {liveHTLC},
+			},
+		},
+	}
+
+	chanArb.cfg.ChainEvents.LocalUnilateralClosure <- uniCloseInfo
+
+	chanArbCtx.AssertStateTransitions(
+		StateContractClosed,
+		StateWaitingFullResolution,
+	)
+
+	select {
+	case msgs := <-chanArbCtx.resolutions:
+		require.Len(t, msgs, 1)
+		require.EqualValues(t, htlcIndex, msgs[0].HtlcIndex)
+
+	case <-time.After(defaultTimeout):
+		t.Fatalf("resolution msgs not sent")
+	}
+
+	chanArbCtx.receiveBlockbeat(int(broadcastHeight + 1))
+}
+
 // TestChannelArbitratorPendingExpiredHTLC tests that if we have pending htlc
 // that is expired we will only go to chain if we are running at least the
 // time defined in PaymentsExpirationGracePeriod.
@@ -2772,6 +3336,25 @@ func TestSweepLocalAnchor(t *testing.T) {
 	)
 }
 
+// anchorSweeperMock checks confirmation evidence while reusing the existing
+// sweeper fixture's delivery and results for the channel state transitions.
+type anchorSweeperMock struct {
+	testifymock.Mock
+	*mockSweeper
+}
+
+// SweepInput verifies the caller's evidence before forwarding to the fixture.
+func (s *anchorSweeperMock) SweepInput(inp input.Input,
+	params sweep.Params) (chan sweep.Result, error) {
+
+	s.Called(inp, params)
+
+	return s.mockSweeper.SweepInput(inp, params)
+}
+
+// The embedded fixture supplies the other contractcourt sweep operations.
+var _ UtxoSweeper = (*anchorSweeperMock)(nil)
+
 // TestChannelArbitratorAnchors asserts that the commitment tx anchor is swept.
 func TestChannelArbitratorAnchors(t *testing.T) {
 	log := &mockArbitratorLog{
@@ -2781,6 +3364,27 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 
 	chanArbCtx, err := createTestChannelArbitrator(t, log)
 	require.NoError(t, err, "unable to create ChannelArbitrator")
+
+	// Arrange exact expectations for the two speculative anchors and the
+	// resolver's confirmed anchor. This checks the evidence producer rather
+	// than supplying confirmation directly to a sweeper-side regression.
+	sweeper := &anchorSweeperMock{
+		mockSweeper: chanArbCtx.sweeper,
+	}
+	sweeper.On("SweepInput", testifymock.Anything, testifymock.MatchedBy(
+		func(params sweep.Params) bool {
+			return !params.ParentConfirmed
+		},
+	)).Return().Twice()
+	sweeper.On("SweepInput", testifymock.Anything, testifymock.MatchedBy(
+		func(params sweep.Params) bool {
+			return params.ParentConfirmed
+		},
+	)).Return().Once()
+	t.Cleanup(func() {
+		sweeper.AssertExpectations(t)
+	})
+	chanArbCtx.chanArb.cfg.Sweeper = sweeper
 
 	// Replace our mocked put report function with one which will push
 	// reports into a channel for us to consume. We update this function
@@ -2912,7 +3516,8 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 		t.Fatalf("no response received")
 	}
 
-	// Now notify about the local force close getting confirmed.
+	// Act by confirming the close so the real anchor resolver must offer
+	// the confirmed parent, after the speculative pre-confirmation offers.
 	closeTx := &wire.MsgTx{
 		TxIn: []*wire.TxIn{
 			{
@@ -2996,6 +3601,8 @@ func TestChannelArbitratorAnchors(t *testing.T) {
 
 	assertResolverReport(t, reports, expectedReport)
 
+	// Assert the existing deadlines and completion; cleanup also verifies
+	// the exact confirmation evidence on all three real SweepInput calls.
 	// We expect two anchor inputs, the local and the remote to be swept.
 	// Thus we should expect there are two deadlines used, both are equal
 	// to htlcWithPreimage's CLTV.
@@ -3033,6 +3640,8 @@ func TestChannelArbitratorStartForceCloseFail(t *testing.T) {
 		expectedState ArbitratorState
 
 		expectedStartup bool
+
+		synchronousRestart bool
 	}{
 		{
 			name: "Commitment is rejected because of low mempool " +
@@ -3042,11 +3651,18 @@ func TestChannelArbitratorStartForceCloseFail(t *testing.T) {
 			expectedStartup: true,
 		},
 		{
-			// We map a rejected rbf transaction to ErrDoubleSpend
-			// in lnd.
-			name: "Commitment is rejected because of a " +
-				"rbf transaction not succeeding",
+			name: "Commitment is rejected because it is " +
+				"already spent",
 			broadcastErr:    lnwallet.ErrDoubleSpend,
+			expectedState:   StateCommitmentBroadcasted,
+			expectedStartup: true,
+		},
+		{
+			// The wallet returns ErrInsufficientFee when another
+			// commitment is already in the mempool.
+			name: "Commitment replacement pays " +
+				"insufficient fee",
+			broadcastErr:    chain.ErrInsufficientFee,
 			expectedState:   StateCommitmentBroadcasted,
 			expectedStartup: true,
 		},
@@ -3061,14 +3677,20 @@ func TestChannelArbitratorStartForceCloseFail(t *testing.T) {
 			expectedStartup: true,
 		},
 
-		// We started after the DLP was triggered, and try to force
-		// close. This is rejected as we can't force close with local
-		// data loss. We should still be able to start up however.
+		// A restored channel restarts after its force-close state was
+		// persisted. The restored shell returns the local-data-loss
+		// sentinel because it has no commitment to broadcast. Startup
+		// must leave the arbitrator waiting for the remote close.
 		{
-			name:            "ignore force close local data loss",
-			forceCloseErr:   lnwallet.ErrForceCloseLocalDataLoss,
-			expectedState:   StateBroadcastCommit,
-			expectedStartup: true,
+			name: "restored channel waits for remote close " +
+				"after restart",
+			forceCloseErr: fmt.Errorf(
+				"restored channel: %w",
+				lnwallet.ErrForceCloseLocalDataLoss,
+			),
+			expectedState:      StateBroadcastCommit,
+			expectedStartup:    true,
+			synchronousRestart: true,
 		},
 	}
 
@@ -3101,6 +3723,17 @@ func TestChannelArbitratorStartForceCloseFail(t *testing.T) {
 			)
 
 			chanArb := chanArbCtx.chanArb
+
+			if test.synchronousRestart {
+				chanArb.state = test.expectedState
+				err = chanArb.progressStateMachineAfterRestart(
+					0, nil,
+				)
+				require.NoError(t, err)
+				chanArbCtx.AssertState(test.expectedState)
+
+				return
+			}
 
 			// Customize the PublishTx function of the arbitrator.
 			chanArb.cfg.PublishTx = func(*wire.MsgTx,
@@ -3197,4 +3830,115 @@ func newBeatFromHeight(height int32) *chainio.Beat {
 	}
 
 	return chainio.NewBeat(epoch)
+}
+
+// TestChannelArbitratorAMPPreimageAvailable asserts that the channel
+// arbitrator goes on-chain to claim an incoming AMP HTLC once the invoice
+// registry has settled it. AMP HTLCs are paid to a child hash and their
+// invoices have no invoice-level preimage, so neither the preimage cache nor
+// the invoice lookup by hash can find the preimage.
+func TestChannelArbitratorAMPPreimageAvailable(t *testing.T) {
+	t.Parallel()
+
+	const (
+		broadcastDelta = 10
+		expiry         = 200
+		height         = expiry - broadcastDelta
+	)
+
+	setID := [32]byte{1}
+	preimage := lntypes.Preimage{2}
+	knownPreimage := lntypes.Preimage{4}
+
+	registry := &mockRegistry{}
+	witnessBeacon := newMockWitnessBeacon()
+	witnessBeacon.lookupPreimage[knownPreimage.Hash()] = knownPreimage
+	onionProcessor := &mockOnionProcessor{
+		isExit: true,
+		amp:    record.NewAMP([32]byte{3}, setID, 0),
+	}
+	chanArb := &ChannelArbitrator{
+		cfg: ChannelArbitratorConfig{
+			ChainArbitratorConfig: ChainArbitratorConfig{
+				PreimageDB:             witnessBeacon,
+				Registry:               registry,
+				OnionProcessor:         onionProcessor,
+				IncomingBroadcastDelta: broadcastDelta,
+				OutgoingBroadcastDelta: broadcastDelta,
+			},
+		},
+	}
+
+	htlc := channeldb.HTLC{
+		RHash:         preimage.Hash(),
+		Incoming:      true,
+		RefundTimeout: expiry,
+		OutputIndex:   0,
+	}
+	htlcs := newHtlcSet([]channeldb.HTLC{htlc})
+
+	// Before the HTLC enters its broadcast window, there is no reason to
+	// decode its onion to look for an AMP preimage.
+	actions, err := chanArb.checkCommitChainActions(
+		height-1, chainTrigger, htlcs,
+	)
+	require.NoError(t, err)
+	require.Empty(t, actions)
+	require.Nil(t, onionProcessor.offeredOnionBlob)
+
+	// While the AMP set isn't settled, there is nothing to claim and we
+	// must not go on-chain.
+	actions, err = chanArb.checkCommitChainActions(
+		height, chainTrigger, htlcs,
+	)
+	require.NoError(t, err)
+	require.Empty(t, actions)
+	require.NotNil(t, onionProcessor.offeredOnionBlob)
+
+	// A failed AMP lookup must not block another HTLC whose preimage is
+	// already known.
+	knownHtlc := channeldb.HTLC{
+		RHash:         knownPreimage.Hash(),
+		Incoming:      true,
+		RefundTimeout: expiry,
+		OutputIndex:   1,
+		HtlcIndex:     1,
+	}
+	htlcs = newHtlcSet([]channeldb.HTLC{htlc, knownHtlc})
+
+	registry.ampLookupErr = errors.New("lookup failed")
+	actions, err = chanArb.checkCommitChainActions(
+		height, chainTrigger, htlcs,
+	)
+	require.NoError(t, err)
+	require.Len(t, actions[HtlcIncomingWatchAction], 2)
+
+	// Once the lookup recovers and the registry has settled the AMP HTLC,
+	// the next block evaluation must take action for it even without the
+	// unrelated HTLC.
+	registry.ampLookupErr = nil
+	registry.ampPreimages = map[[32]byte][]lntypes.Preimage{
+		setID: {preimage},
+	}
+	htlcs = newHtlcSet([]channeldb.HTLC{htlc})
+	actions, err = chanArb.checkCommitChainActions(
+		height, chainTrigger, htlcs,
+	)
+	require.NoError(t, err)
+	require.Len(t, actions[HtlcIncomingWatchAction], 1)
+	require.Equal(t, preimage.Hash(),
+		lntypes.Hash(actions[HtlcIncomingWatchAction][0].RHash))
+
+	// The invoice registry only answers for HTLCs offered to us. An
+	// outgoing HTLC must not be claimed with an AMP child preimage, even if
+	// its payload decodes as an exit AMP hop whose child preimage the
+	// registry released.
+	outgoing := htlc
+	outgoing.Incoming = false
+	onionProcessor.offeredOnionBlob = nil
+
+	available, err := chanArb.incomingPreimageAvailable(outgoing)
+	require.NoError(t, err)
+	require.False(t, available)
+	require.Nil(t, onionProcessor.offeredOnionBlob)
 }

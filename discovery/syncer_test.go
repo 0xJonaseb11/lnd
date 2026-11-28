@@ -537,6 +537,72 @@ func TestGossipSyncerFilterGossipMsgsAllInMemory(t *testing.T) {
 	}
 }
 
+// TestGossipSyncerLiveHorizonCoversInFlightUpdates asserts that a channel
+// update signed shortly before we enable live updates from a peer, but only
+// accepted by that peer after it answered our sync queries, is still relayed
+// to us.
+//
+// The remote peer filters relayed gossip by the timestamp the message was
+// signed with. If our update horizon started at the current time, such an
+// update would neither be part of the peer's query replies nor pass its relay
+// filter, and since a range sync only compares channel IDs, we'd never learn
+// that half of the channel's policy.
+func TestGossipSyncerLiveHorizonCoversInFlightUpdates(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// The update was signed by its origin node a few seconds before we
+	// enable live updates, and is still in flight at our peer.
+	signedAt := time.Now().Add(-3 * time.Second)
+
+	// Our syncer moves to an active sync, which makes it send its update
+	// horizon to the peer.
+	localMsgs, localSyncer, _ := newTestSyncer(
+		lnwire.ShortChannelID{BlockHeight: latestKnownHeight},
+		defaultEncoding, defaultChunkSize,
+	)
+	localSyncer.setSyncState(chansSynced)
+	localSyncer.setSyncType(PassiveSync)
+	localSyncer.Start()
+	defer localSyncer.Stop()
+
+	require.NoError(t, localSyncer.ProcessSyncTransition(ActiveSync))
+
+	var horizon *lnwire.GossipTimestampRange
+	select {
+	case msgs := <-localMsgs:
+		require.Len(t, msgs, 1)
+		require.IsType(t, &lnwire.GossipTimestampRange{}, msgs[0])
+		horizon, _ = msgs[0].(*lnwire.GossipTimestampRange)
+
+	case <-time.After(time.Second):
+		require.FailNow(t, "no update horizon sent")
+	}
+
+	// The peer's syncer for us applies that horizon. Once the peer has
+	// accepted the in-flight update, it filters the update through the
+	// horizon before relaying it to us.
+	remoteMsgs, remoteSyncer, _ := newTestSyncer(
+		lnwire.NewShortChanIDFromInt(10), defaultEncoding,
+		defaultChunkSize,
+	)
+	remoteSyncer.remoteUpdateHorizon = horizon
+
+	update := &lnwire.ChannelUpdate1{
+		ShortChannelID: lnwire.NewShortChanIDFromInt(10),
+		Timestamp:      uint32(signedAt.Unix()),
+	}
+	remoteSyncer.FilterGossipMsgs(ctx, msgWithSenders{msg: update})
+
+	select {
+	case msgs := <-remoteMsgs:
+		require.Equal(t, []lnwire.Message{update}, msgs)
+
+	case <-time.After(time.Second):
+		require.FailNow(t, "in-flight channel update was not relayed")
+	}
+}
+
 // TestGossipSyncerApplyNoHistoricalGossipFilter tests that once a gossip filter
 // is applied for the remote peer, then we don't send the peer all known
 // messages which are within their desired time horizon.
@@ -1884,7 +1950,10 @@ func queryBatch(t *testing.T,
 			case <-time.After(time.Second * 2):
 				t.Fatalf("node 2 didn't read msg")
 
-			case syncer1.gossipMsgs <- msg:
+			case syncer1.gossipMsgs <- replyEnvelope{
+				gen: syncer1.chanRangeQueryGen.Load(),
+				msg: msg,
+			}:
 			}
 		}
 	}
@@ -1985,7 +2054,10 @@ func TestGossipSyncerRoutineSync(t *testing.T) {
 				case <-time.After(time.Second * 2):
 					t.Fatalf("node 2 didn't read msg")
 
-				case syncer1.gossipMsgs <- msg:
+				case syncer1.gossipMsgs <- replyEnvelope{
+					gen: syncer1.chanRangeQueryGen.Load(),
+					msg: msg,
+				}:
 				}
 			}
 		}
@@ -2031,7 +2103,10 @@ func TestGossipSyncerRoutineSync(t *testing.T) {
 			case <-time.After(time.Second * 2):
 				t.Fatalf("node 2 didn't read msg")
 
-			case syncer2.gossipMsgs <- msg:
+			case syncer2.gossipMsgs <- replyEnvelope{
+				gen: syncer2.chanRangeQueryGen.Load(),
+				msg: msg,
+			}:
 
 			}
 		}
@@ -2165,7 +2240,10 @@ func TestGossipSyncerAlreadySynced(t *testing.T) {
 				case <-time.After(time.Second * 2):
 					t.Fatalf("node 2 didn't read msg")
 
-				case syncer2.gossipMsgs <- msg:
+				case syncer2.gossipMsgs <- replyEnvelope{
+					gen: syncer2.chanRangeQueryGen.Load(),
+					msg: msg,
+				}:
 				}
 			}
 		}
@@ -2188,7 +2266,10 @@ func TestGossipSyncerAlreadySynced(t *testing.T) {
 				case <-time.After(time.Second * 2):
 					t.Fatalf("node 2 didn't read msg")
 
-				case syncer1.gossipMsgs <- msg:
+				case syncer1.gossipMsgs <- replyEnvelope{
+					gen: syncer1.chanRangeQueryGen.Load(),
+					msg: msg,
+				}:
 				}
 			}
 		}
@@ -2231,7 +2312,10 @@ func TestGossipSyncerAlreadySynced(t *testing.T) {
 			case <-time.After(time.Second * 2):
 				t.Fatalf("node 2 didn't read msg")
 
-			case syncer2.gossipMsgs <- msg:
+			case syncer2.gossipMsgs <- replyEnvelope{
+				gen: syncer2.chanRangeQueryGen.Load(),
+				msg: msg,
+			}:
 
 			}
 		}
@@ -2253,7 +2337,10 @@ func TestGossipSyncerAlreadySynced(t *testing.T) {
 			case <-time.After(time.Second * 2):
 				t.Fatalf("node 2 didn't read msg")
 
-			case syncer1.gossipMsgs <- msg:
+			case syncer1.gossipMsgs <- replyEnvelope{
+				gen: syncer1.chanRangeQueryGen.Load(),
+				msg: msg,
+			}:
 
 			}
 		}
@@ -2288,30 +2375,74 @@ func TestGossipSyncerSyncTransitions(t *testing.T) {
 		}
 	}
 
+	// assertFullSyncMsgSent asserts that the syncer sends a
+	// GossipTimestampRange message requesting all future updates. The
+	// syncer stamps the message with its own clock, so we can't
+	// assert an exact first timestamp: a second boundary may be
+	// crossed between the syncer stamping the message and the test
+	// sampling its own expectation, making an exact comparison
+	// flaky. Instead, we assert that the stamped first timestamp
+	// falls within [startTime, now], shifted into the past by the
+	// update horizon slack, where startTime is sampled just before
+	// the syncer is started.
+	assertFullSyncMsgSent := func(t *testing.T,
+		msgChan chan []lnwire.Message, g *GossipSyncer,
+		startTime time.Time) {
+
+		t.Helper()
+
+		var msgSent lnwire.Message
+		select {
+		case msgs := <-msgChan:
+			require.Len(t, msgs, 1, "expected to send a single "+
+				"message at a time")
+			msgSent = msgs[0]
+
+		case <-time.After(time.Second):
+			require.FailNowf(t, "no message sent",
+				"expected to send %T message",
+				&lnwire.GossipTimestampRange{})
+		}
+
+		require.IsType(t, &lnwire.GossipTimestampRange{}, msgSent)
+		rangeMsg, _ := msgSent.(*lnwire.GossipTimestampRange)
+
+		require.Equal(t, g.cfg.chainHash, rangeMsg.ChainHash)
+		require.Equal(
+			t, uint32(math.MaxUint32), rangeMsg.TimestampRange,
+		)
+
+		firstTimestamp := rangeMsg.FirstTimestamp
+		require.GreaterOrEqual(
+			t, firstTimestamp,
+			uint32(liveUpdateHorizonStart(startTime).Unix()),
+			"first timestamp starts too far in the past",
+		)
+		require.LessOrEqual(
+			t, firstTimestamp,
+			uint32(liveUpdateHorizonStart(time.Now()).Unix()),
+			"first timestamp lacks the update horizon slack",
+		)
+	}
+
 	tests := []struct {
 		name          string
 		entrySyncType SyncerType
 		finalSyncType SyncerType
 		assert        func(t *testing.T, msgChan chan []lnwire.Message,
-			syncer *GossipSyncer)
+			syncer *GossipSyncer, startTime time.Time)
 	}{
 		{
 			name:          "active to passive",
 			entrySyncType: ActiveSync,
 			finalSyncType: PassiveSync,
 			assert: func(t *testing.T, mChan chan []lnwire.Message,
-				g *GossipSyncer) {
+				g *GossipSyncer, startTime time.Time) {
 
 				// When we first boot up, we expect that we
 				// send out a message that indicates we want
 				// all the updates from here on.
-				firstTimestamp := uint32(time.Now().Unix())
-				assertMsgSent(
-					t, mChan, &lnwire.GossipTimestampRange{
-						FirstTimestamp: firstTimestamp,
-						TimestampRange: math.MaxUint32,
-					},
-				)
+				assertFullSyncMsgSent(t, mChan, g, startTime)
 
 				// When transitioning from active to passive, we
 				// should expect to see a new local update
@@ -2327,11 +2458,7 @@ func TestGossipSyncerSyncTransitions(t *testing.T) {
 					},
 				)
 
-				syncState := g.syncState()
-				if syncState != chansSynced {
-					t.Fatalf("expected syncerState %v, "+
-						"got %v", chansSynced, syncState)
-				}
+				require.Equal(t, chansSynced, g.syncState())
 			},
 		},
 		{
@@ -2339,24 +2466,16 @@ func TestGossipSyncerSyncTransitions(t *testing.T) {
 			entrySyncType: PassiveSync,
 			finalSyncType: ActiveSync,
 			assert: func(t *testing.T, msgChan chan []lnwire.Message,
-				g *GossipSyncer) {
+				g *GossipSyncer, startTime time.Time) {
 
 				// When transitioning from historical to active,
 				// we should expect to see a new local update
 				// horizon sent to the remote peer indicating
 				// that it would like to receive any future
 				// updates.
-				firstTimestamp := uint32(time.Now().Unix())
-				assertMsgSent(t, msgChan, &lnwire.GossipTimestampRange{
-					FirstTimestamp: firstTimestamp,
-					TimestampRange: math.MaxUint32,
-				})
+				assertFullSyncMsgSent(t, msgChan, g, startTime)
 
-				syncState := g.syncState()
-				if syncState != chansSynced {
-					t.Fatalf("expected syncerState %v, "+
-						"got %v", chansSynced, syncState)
-				}
+				require.Equal(t, chansSynced, g.syncState())
 			},
 		},
 	}
@@ -2382,7 +2501,10 @@ func TestGossipSyncerSyncTransitions(t *testing.T) {
 			syncer.setSyncType(test.entrySyncType)
 
 			// We'll then start the syncer in order to process the
-			// request.
+			// request. We sample the current time just before, as
+			// any GossipTimestampRange the syncer sends from here
+			// on is stamped no earlier than this.
+			startTime := time.Now()
 			syncer.Start()
 			defer syncer.Stop()
 
@@ -2391,16 +2513,12 @@ func TestGossipSyncerSyncTransitions(t *testing.T) {
 
 			// The syncer should now have the expected final
 			// SyncerType that the test expects.
-			syncType := syncer.SyncType()
-			if syncType != test.finalSyncType {
-				t.Fatalf("expected syncType %v, got %v",
-					test.finalSyncType, syncType)
-			}
+			require.Equal(t, test.finalSyncType, syncer.SyncType())
 
 			// Finally, we'll run a set of assertions for each test
 			// to ensure the syncer performed its expected duties
 			// after processing its sync transition.
-			test.assert(t, msgChan, syncer)
+			test.assert(t, msgChan, syncer, startTime)
 		})
 	}
 }
@@ -2665,7 +2783,7 @@ func TestGossipSyncerMaxChannelRangeSCIDs(t *testing.T) {
 	}
 
 	numFullReplies := maxChanRangeReplySCIDs / len(scids)
-	for i := 0; i < numFullReplies; i++ {
+	for range numFullReplies {
 		require.NoError(t, syncer.processChanRangeReply(ctx, reply))
 	}
 
@@ -2687,12 +2805,242 @@ func TestGossipSyncerMaxChannelRangeSCIDs(t *testing.T) {
 		lnwire.NewShortChanIDFromInt(uint64(len(scids))),
 	}
 	err = syncer.processChanRangeReply(ctx, reply)
+	require.ErrorIs(t, err, errChanRangeReplyTooLarge)
 	require.ErrorContains(
 		t, err, "exceeds maximum number of short channel IDs",
 	)
 	require.Empty(t, syncer.bufferedChanRangeReplies)
 	require.Zero(t, syncer.numChanRangeReplySCIDsRcvd)
 	require.Nil(t, syncer.curQueryRangeMsg)
+}
+
+// TestGossipSyncerRotatesOnRejectedChannelRange ensures that a rejected range
+// response requests another historical syncer without stopping this one.
+func TestGossipSyncerRotatesOnRejectedChannelRange(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		mutate      func(*GossipSyncer, *lnwire.ReplyChannelRange)
+		expectedErr error
+	}{
+		{
+			name: "SCID limit",
+			mutate: func(syncer *GossipSyncer,
+				reply *lnwire.ReplyChannelRange) {
+
+				syncer.numChanRangeReplySCIDsRcvd =
+					maxChanRangeReplySCIDs
+				reply.ShortChanIDs = []lnwire.ShortChannelID{{
+					BlockHeight: reply.FirstBlockHeight,
+				}}
+			},
+			expectedErr: errChanRangeReplyTooLarge,
+		},
+		{
+			name: "range before query",
+			mutate: func(_ *GossipSyncer,
+				reply *lnwire.ReplyChannelRange) {
+
+				reply.FirstBlockHeight--
+			},
+			expectedErr: errInvalidChanRangeReply,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			msgChan, syncer, _ := newTestSyncer(
+				lnwire.ShortChannelID{
+					BlockHeight: latestKnownHeight,
+				}, defaultEncoding, defaultChunkSize,
+			)
+			failureErr := make(chan error, 1)
+			syncer.cfg.historicalSyncFailed = func(_ *GossipSyncer,
+				err error) {
+
+				failureErr <- err
+			}
+
+			syncer.Start()
+			defer syncer.Stop()
+
+			var query *lnwire.QueryChannelRange
+			select {
+			case msgs := <-msgChan:
+				require.Len(t, msgs, 1)
+				var ok bool
+				query, ok = msgs[0].(*lnwire.QueryChannelRange)
+				require.True(t, ok)
+
+			case <-time.After(time.Second):
+				t.Fatal("expected channel range query")
+			}
+
+			require.Eventually(t, func() bool {
+				state := syncer.syncState()
+
+				return state == waitingQueryRangeReply
+			}, time.Second, 10*time.Millisecond)
+
+			reply := &lnwire.ReplyChannelRange{
+				ChainHash:        query.ChainHash,
+				FirstBlockHeight: query.FirstBlockHeight,
+				NumBlocks:        query.NumBlocks,
+				EncodingType:     lnwire.EncodingSortedPlain,
+			}
+			test.mutate(syncer, reply)
+			require.NoError(
+				t, syncer.ProcessQueryMsg(reply, nil),
+			)
+
+			select {
+			case err := <-failureErr:
+				require.ErrorIs(t, err, test.expectedErr)
+
+			case <-time.After(time.Second):
+				t.Fatal("expected historical sync failure")
+			}
+
+			require.Eventually(t, func() bool {
+				return syncer.syncState() == chansSynced
+			}, time.Second, 10*time.Millisecond)
+			syncType := syncer.SyncType()
+			require.NoError(
+				t, syncer.ProcessSyncTransition(syncType),
+			)
+		})
+	}
+}
+
+// TestGossipSyncerDoesNotReuseQueuedRangeReply ensures that a
+// ReplyChannelRange accepted for one query attempt and left queued when
+// that attempt fails cannot be consumed as a response to a later attempt.
+func TestGossipSyncerDoesNotReuseQueuedRangeReply(t *testing.T) {
+	t.Parallel()
+
+	msgChan, syncer, _ := newTestSyncer(
+		lnwire.ShortChannelID{
+			BlockHeight: latestKnownHeight,
+		}, defaultEncoding, defaultChunkSize,
+	)
+	failureErr := make(chan error, 2)
+	syncer.cfg.historicalSyncFailed = func(_ *GossipSyncer, err error) {
+		failureErr <- err
+	}
+
+	syncer.Start()
+	defer syncer.Stop()
+
+	var query *lnwire.QueryChannelRange
+	select {
+	case msgs := <-msgChan:
+		require.Len(t, msgs, 1)
+		var ok bool
+		query, ok = msgs[0].(*lnwire.QueryChannelRange)
+		require.True(t, ok)
+
+	case <-time.After(time.Second):
+		t.Fatal("expected channel range query")
+	}
+
+	require.Eventually(t, func() bool {
+		return syncer.syncState() == waitingQueryRangeReply
+	}, time.Second, 10*time.Millisecond)
+
+	// Queue two replies while the syncer's goroutine has not yet read
+	// either: an invalid one that fails the current attempt, and a
+	// second one that must not be interpreted as a response to the
+	// attempt that follows.
+	// The replies below are crafted to not be considered legacy, so
+	// that the range validation applies to them. The invalid reply
+	// starts one block below the queried range, which is rejected.
+	invalidReply := &lnwire.ReplyChannelRange{
+		ChainHash:        query.ChainHash,
+		FirstBlockHeight: query.FirstBlockHeight - 1,
+		NumBlocks:        query.NumBlocks,
+		EncodingType:     lnwire.EncodingSortedPlain,
+	}
+	// The second reply is crafted to be invalid for both attempts: the
+	// retry queries from the genesis block, so the first attempt's
+	// starting height would be accepted there. Instead, start one
+	// block past the first query's last covered height, which neither
+	// attempt's range contains. If it were wrongly consumed as the
+	// response to the new attempt below it would fail that attempt,
+	// which the test detects through the failure callback.
+	secondReply := &lnwire.ReplyChannelRange{
+		ChainHash:        query.ChainHash,
+		FirstBlockHeight: query.LastBlockHeight() + 1,
+		NumBlocks:        query.NumBlocks,
+		EncodingType:     lnwire.EncodingSortedPlain,
+	}
+	require.NoError(t, syncer.ProcessQueryMsg(invalidReply, nil))
+	require.NoError(t, syncer.ProcessQueryMsg(secondReply, nil))
+
+	select {
+	case err := <-failureErr:
+		require.ErrorIs(t, err, errInvalidChanRangeReply)
+
+	case <-time.After(time.Second):
+		t.Fatal("expected historical sync failure")
+	}
+
+	require.Eventually(t, func() bool {
+		return syncer.syncState() == chansSynced
+	}, time.Second, 10*time.Millisecond)
+
+	// The failed attempt consumed the first reply, so the second one
+	// must still be queued while no attempt is reading from it.
+	require.Len(t, syncer.gossipMsgs, 1)
+
+	// Start a new attempt. Its query generation differs from the one
+	// the queued reply was accepted for, so the reply must be discarded
+	// and the new attempt must stay waiting rather than treating the
+	// stale reply as its response.
+	require.NoError(t, syncer.historicalSync())
+
+	// After returning to chansSynced the syncer first sends its update
+	// horizon, so drain that before awaiting the new query.
+	select {
+	case msgs := <-msgChan:
+		_, ok := msgs[0].(*lnwire.GossipTimestampRange)
+		require.True(t, ok)
+
+	case <-time.After(time.Second):
+		t.Fatal("expected update horizon")
+	}
+
+	select {
+	case msgs := <-msgChan:
+		require.Len(t, msgs, 1)
+		_, ok := msgs[0].(*lnwire.QueryChannelRange)
+		require.True(t, ok)
+
+	case <-time.After(time.Second):
+		t.Fatal("expected new channel range query")
+	}
+
+	require.Eventually(t, func() bool {
+		return syncer.syncState() == waitingQueryRangeReply
+	}, time.Second, 10*time.Millisecond)
+
+	// The stale reply is consumed and dropped without failing the new
+	// attempt or completing it. The queue drains as the reply is
+	// discarded, and the syncer must still be waiting for the response
+	// to the new query, with no failure reported for it.
+	require.Eventually(t, func() bool {
+		return len(syncer.gossipMsgs) == 0
+	}, time.Second, 10*time.Millisecond)
+
+	select {
+	case err := <-failureErr:
+		t.Fatalf("new attempt failed from stale reply: %v", err)
+
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.Equal(t, waitingQueryRangeReply, syncer.syncState())
 }
 
 // TestGossipSyncerChanRangeReplyNoQuery ensures that a range reply which
@@ -2900,12 +3248,10 @@ func TestGossipSyncerStateHandlerErrors(t *testing.T) {
 				// racing the syncer's own goroutine.
 				assertRangeSyncAborted(t, s)
 
-				// NOTE: the syncer is left in
-				// waitingQueryRangeReply with no live handler.
-				// That matches how every other terminal error
-				// in this state machine behaves today.
+				// The peer remains connected and the syncer
+				// returns to its terminal state.
 				require.Equal(
-					t, waitingQueryRangeReply,
+					t, chansSynced,
 					s.syncState(),
 				)
 			},

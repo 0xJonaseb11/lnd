@@ -2,7 +2,6 @@ package peer
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -59,6 +58,7 @@ import (
 	"github.com/lightningnetwork/lnd/ticker"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/lightningnetwork/lnd/watchtower/wtclient"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -112,6 +112,36 @@ var (
 	// either the Brontide doesn't know of it, or the channel in question
 	// is pending.
 	ErrChannelNotFound = fmt.Errorf("channel not found")
+
+	// ErrCoopCloseAbortedByLinkFailure is delivered to a locally initiated
+	// cooperative close that is retired without reaching a close, most
+	// often because the channel's link failed. A retirement that does not
+	// name a more specific reason reports this one. Were the caller not
+	// told, it would wait on a close that nothing is left to finish, since
+	// a retired closer answers nothing further.
+	ErrCoopCloseAbortedByLinkFailure = errors.New(
+		"cooperative close aborted by link failure",
+	)
+
+	// ErrCoopCloseAbortedByBreach is delivered to a locally initiated
+	// cooperative close whose channel turned out to be breached rather
+	// than closed cooperatively. It is kept apart from the link-failure
+	// sentinel because a breach is a terminal channel event rather than
+	// a transient failure, so a caller which read one as the other would
+	// be wrong to retry.
+	ErrCoopCloseAbortedByBreach = errors.New(
+		"cooperative close aborted by channel breach",
+	)
+
+	// errPingFlood gives every flood-teardown path one stable identity. The
+	// peer still records the descriptive text, while callers and tests can
+	// match wrapped instances without depending on that text.
+	errPingFlood = errors.New("ping flood limit exceeded")
+
+	// errQueueOverflow identifies teardown caused by a bounded outgoing
+	// backlog. The detailed attempted totals wrap this stable identity so a
+	// synchronous sender can distinguish overload from generic peer exit.
+	errQueueOverflow = errors.New("outgoing message queue limit exceeded")
 )
 
 // outgoingMsg packages an lnwire.Message to be sent out on the wire, along with
@@ -121,6 +151,10 @@ type outgoingMsg struct {
 	priority bool
 	msg      lnwire.Message
 	errChan  chan error // MUST be buffered.
+
+	// queueCost is calculated before insertion so the generic queue can
+	// account for retained memory without interpreting wire message types.
+	queueCost int
 }
 
 // newChannelMsg packages a chanstate.OpenChannel with a channel that allows
@@ -585,6 +619,13 @@ type Brontide struct {
 
 	pingManager *PingManager
 
+	// pingLimiter bounds inbound Ping work before message routing. Keeping
+	// the limiter on the peer gives each connection an independent budget.
+	pingLimiter *rate.Limiter
+
+	// queueLimits supplies one accounting policy to the producer and queue.
+	queueLimits queueLimits
+
 	// lastPingPayload stores an unsafe pointer wrapped as an atomic
 	// variable which points to the last payload the remote party sent us
 	// as their ping.
@@ -666,9 +707,22 @@ type Brontide struct {
 	// a particular channel are sent over.
 	localCloseChanReqs chan *htlcswitch.ChanClose
 
-	// linkFailures receives all reported channel failures from the switch,
-	// and instructs the channelManager to clean remaining channel state.
-	linkFailures chan linkFailureReport
+	// activeCloseReqs tracks the callers waiting on a cooperative close
+	// that the active closers do not carry themselves. The legacy closer
+	// holds its own request, but the RBF one does not, so a caller is only
+	// reachable here.
+	activeCloseReqs *closeReqRegistry
+
+	// rbfBumpSeq assigns a unique sequence number to each RPC RBF close
+	// or fee-bump request so a cancelled caller only retracts its own
+	// unstarted bump.
+	rbfBumpSeq atomic.Uint64
+
+	// linkFailures decouples link failure producers from the channelManager
+	// that consumes them. Each link reports at most one failure, and the
+	// unbounded queue preserves every report without making a link wait for
+	// the manager to be ready.
+	linkFailures *fn.ConcurrentQueue[linkFailureReport]
 
 	// chanCloseMsgs is a channel that any message related to channel
 	// closures are sent over. This includes lnwire.Shutdown message as
@@ -692,6 +746,13 @@ type Brontide struct {
 	// avoid getting into loop where both peers will respond to the other
 	// peer's chansync message with its own over and over again.
 	resentChanSyncMsg map[lnwire.ChannelID]struct{}
+
+	// chanSyncSent records channels for which this connection has already
+	// queued channel_reestablish. A pending channel has no link at
+	// reconnect, so loadActiveChannels queues the message itself. The link
+	// created after confirmation must not send a second copy: that message
+	// is not a reconnection, and peers fail the channel.
+	chanSyncSent *lnutils.SyncMap[lnwire.ChannelID, struct{}]
 
 	// channelEventClient is the channel event subscription client that's
 	// used to assist retry enabling the channels. This client is only
@@ -741,11 +802,15 @@ func NewBrontide(cfg Config) *Brontide {
 		msgmux.NewMultiMsgRouter(),
 	))
 
+	chanSyncSent := &lnutils.SyncMap[lnwire.ChannelID, struct{}]{}
+
 	p := &Brontide{
 		cfg:           cfg,
 		activeSignal:  make(chan struct{}),
 		sendQueue:     make(chan outgoingMsg),
 		outgoingQueue: make(chan outgoingMsg),
+		pingLimiter:   defaultPingLimiter(),
+		queueLimits:   defaultQueueLimits(),
 		addedChannels: &lnutils.SyncMap[lnwire.ChannelID, struct{}]{},
 		activeChannels: &lnutils.SyncMap[
 			lnwire.ChannelID, *lnwallet.LightningChannel,
@@ -759,10 +824,12 @@ func NewBrontide(cfg Config) *Brontide {
 			lnwire.ChannelID, chanCloserFsm,
 		]{},
 		localCloseChanReqs: make(chan *htlcswitch.ChanClose),
-		linkFailures:       make(chan linkFailureReport),
+		activeCloseReqs:    newCloseReqRegistry(),
+		linkFailures:       fn.NewConcurrentQueue[linkFailureReport](1),
 		chanCloseMsgs:      make(chan *closeMsg),
 		chanCloseFlushed:   make(chan lnwire.ChannelID),
 		resentChanSyncMsg:  make(map[lnwire.ChannelID]struct{}),
+		chanSyncSent:       chanSyncSent,
 		startReady:         make(chan struct{}),
 		log:                peerLog.WithPrefix(logPrefix),
 		msgRouter:          msgRouter,
@@ -969,6 +1036,12 @@ func (p *Brontide) Start() error {
 		router.Start(context.Background())
 	})
 
+	// Links are started while loading active channels below, and may
+	// report a failure immediately. Start their failure queue before any
+	// link can use it. Disconnect owns queue shutdown even if Start
+	// returns an error, as it does for the peer's other resources.
+	p.linkFailures.Start()
+
 	msgs, err := p.loadActiveChannels(activeChans)
 	if err != nil {
 		return fmt.Errorf("unable to load channels: %w", err)
@@ -1099,25 +1172,55 @@ func (p *Brontide) taprootShutdownAllowed() bool {
 }
 
 // rbfCoopCloseAllowed returns true if the new RBF coop close flow can be
-// used for a channel of the given type: both parties must have negotiated
-// the RBF coop close feature, and the channel must not be an aux channel.
-// Aux channels (taproot overlay channels, marked by a tapscript root) are
-// excluded even when both peers signal the RBF feature bit: the RBF close
-// state machine does not invoke any of the aux closer hooks, so closing an
-// aux channel through it would produce a close transaction without the aux
-// outputs (destroying the committed assets), which the aux closer is then
-// unable to finalize once the transaction confirms. Such channels fall back
-// to the legacy negotiate closer, which is aux-aware.
-func (p *Brontide) rbfCoopCloseAllowed(chanType chanstate.ChannelType) bool {
+// used for the given channel: both parties must have negotiated the RBF coop
+// close feature. Aux channels (taproot overlay channels, marked by a
+// tapscript root) additionally need an aux closer that supports the RBF flow
+// for the channel. The RBF feature bits are negotiated at the peer level, so
+// the aux closer is what tells us whether the remote party can also drive
+// its aux hooks from within the RBF flow. Without that, closing an aux
+// channel through the RBF flow on our side alone would produce a close
+// transaction without the aux outputs (destroying the committed assets).
+// Such channels fall back to the legacy negotiate closer, which is aux-aware.
+func (p *Brontide) rbfCoopCloseAllowed(chanID lnwire.ChannelID,
+	chanType chanstate.ChannelType) bool {
+
 	bothHaveBit := func(bit lnwire.FeatureBit) bool {
 		return p.RemoteFeatures().HasFeature(bit) &&
 			p.LocalFeatures().HasFeature(bit)
 	}
 
-	featureNegotiated := bothHaveBit(lnwire.RbfCoopCloseOptional) ||
-		bothHaveBit(lnwire.RbfCoopCloseOptionalStaging)
+	featureNegotiated := bothHaveBit(lnwire.RbfCoopCloseOptional)
+	if !featureNegotiated {
+		return false
+	}
 
-	return featureNegotiated && !chanType.HasTapscriptRoot()
+	if !chanType.HasTapscriptRoot() {
+		return true
+	}
+
+	return fn.MapOptionZ(
+		p.cfg.AuxChanCloser, func(aux chancloser.AuxChanCloser) bool {
+			return aux.SupportsRbfClose(chanID, p.cfg.PubKeyBytes)
+		},
+	)
+}
+
+// resumeRbfCoopClose keeps an in-flight overlay close on the protocol
+// that produced its shutdown records and auxiliary settlement data.
+func resumeRbfCoopClose(negotiated, overlay, broadcast bool,
+	shutdown fn.Option[channeldb.ShutdownInfo]) (bool, error) {
+
+	if !overlay || shutdown.IsNone() {
+		return negotiated && (!overlay || !broadcast), nil
+	}
+
+	info := shutdown.UnsafeFromSome()
+	if info.Rbf.Val && !negotiated && !broadcast {
+		return false, fmt.Errorf("cannot resume overlay RBF close " +
+			"without peer support")
+	}
+
+	return info.Rbf.Val && negotiated, nil
 }
 
 // QuitSignal is a method that should return a channel which will be sent upon
@@ -1128,6 +1231,19 @@ func (p *Brontide) rbfCoopCloseAllowed(chanType chanstate.ChannelType) bool {
 // NOTE: Part of the lnpeer.Peer interface.
 func (p *Brontide) QuitSignal() <-chan struct{} {
 	return p.cg.Done()
+}
+
+// deliveryAddrInternalKey returns the taproot internal key of the given
+// delivery address, if it's a taproot address of our wallet.
+func (p *Brontide) deliveryAddrInternalKey(
+	addr lnwire.DeliveryAddress) (fn.Option[btcec.PublicKey], error) {
+
+	addrWithKey, err := p.addrWithInternalKey(addr)
+	if err != nil {
+		return fn.None[btcec.PublicKey](), err
+	}
+
+	return addrWithKey.InternalKey, nil
 }
 
 // addrWithInternalKey takes a delivery script, then attempts to supplement it
@@ -1289,6 +1405,7 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 				p.log.Errorf("Unable to create channel "+
 					"reestablish message for channel %v: "+
 					"%v", chanPoint, err)
+
 				continue
 			}
 
@@ -1380,8 +1497,25 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 		// the funding manager's responsibility to spin up pending
 		// channels. Adding them here would just be extra work as we'll
 		// tear them down when creating + adding the final link.
+		//
+		// BOLT 2 requires channel_reestablish on reconnection for each
+		// remembered channel. Confirmation is not a condition. Start
+		// writes this message before the write handler. The link
+		// created after confirmation must not send a second copy.
 		if lnChan.IsPending() {
 			p.markPendingChannel(chanID)
+
+			chanSync, err := dbChan.ChanSyncMsg()
+			if err != nil {
+				p.log.Errorf("Unable to create channel "+
+					"reestablish message for channel %v: "+
+					"%v", chanPoint, err)
+
+				continue
+			}
+
+			p.chanSyncSent.Store(chanID, struct{}{})
+			msgs = append(msgs, chanSync)
 
 			continue
 		}
@@ -1391,6 +1525,17 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 			return nil, err
 		}
 
+		useRbf, err := resumeRbfCoopClose(
+			p.rbfCoopCloseAllowed(chanID, dbChan.ChanType),
+			dbChan.ChanType.HasTapscriptRoot(), false, shutdownInfo,
+		)
+		if err != nil {
+			p.log.Warnf("ChannelPoint(%v): skipping channel: %v",
+				chanPoint, err)
+
+			continue
+		}
+
 		var (
 			shutdownMsg     fn.Option[lnwire.Shutdown]
 			shutdownInfoErr error
@@ -1398,7 +1543,7 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 		shutdownInfo.WhenSome(func(info channeldb.ShutdownInfo) {
 			// If we can use the new RBF close feature for this
 			// channel, we don't need to create the legacy closer.
-			if p.rbfCoopCloseAllowed(dbChan.ChanType) {
+			if useRbf {
 				return
 			}
 
@@ -1476,7 +1621,7 @@ func (p *Brontide) loadActiveChannels(chans []*chanstate.OpenChannel) (
 
 		// We're using the old co-op close for this channel, so we
 		// don't need to init the new RBF chan closer.
-		if !p.rbfCoopCloseAllowed(dbChan.ChanType) {
+		if !useRbf {
 			continue
 		}
 
@@ -1521,19 +1666,18 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 
 	// onChannelFailure will be called by the link in case the channel
 	// fails for some reason.
-	onChannelFailure := func(chanID lnwire.ChannelID,
+	onChannelFailure := func(_ lnwire.ChannelID,
 		shortChanID lnwire.ShortChannelID,
 		linkErr htlcswitch.LinkFailureError) {
 
 		failure := linkFailureReport{
 			chanPoint:   *chanPoint,
-			chanID:      chanID,
 			shortChanID: shortChanID,
 			linkErr:     linkErr,
 		}
 
 		select {
-		case p.linkFailures <- failure:
+		case p.linkFailures.ChanIn() <- failure:
 		case <-p.cg.Done():
 		case <-p.cfg.Quit:
 		}
@@ -1603,6 +1747,15 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 	// down to ensure that the mailboxes are only ever under the control of
 	// one link.
 	chanID := lnwire.NewChanIDFromOutPoint(*chanPoint)
+
+	// A pending channel already queued channel_reestablish at reconnect.
+	// The link still syncs, but it must not transmit a second copy.
+	if p.chanSyncSent != nil {
+		if _, sent := p.chanSyncSent.Load(chanID); sent {
+			linkCfg.ChanSyncMsgSent = true
+		}
+	}
+
 	p.cfg.Switch.RemoveLink(chanID)
 
 	// With the channel link created, we'll now notify the htlc switch so
@@ -1788,10 +1941,17 @@ func (p *Brontide) Disconnect(reason error) {
 	// peer so we don't leave stale entries in the actor system.
 	p.unregisterRbfCloseActors()
 
+	// Answer any close caller and release any closer this peer still owns.
+	// A closer is only valid for the connection that created it, and
+	// answering a caller is a send that gives up once the peer's context is
+	// done, so this must run before that context is cancelled.
+	p.abandonChanClosers(lnpeer.ErrPeerExiting)
+
 	// Ensure that the TCP connection is properly closed before continuing.
 	p.cfg.Conn.Close()
 
 	p.cg.Quit()
+	p.linkFailures.Stop()
 
 	// If our msg router isn't global (local to this instance), then we'll
 	// stop it. Otherwise, we'll leave it running.
@@ -1831,16 +1991,346 @@ func (p *Brontide) unregisterRbfCloseActor(chanPoint wire.OutPoint) {
 	actorKey.UnregisterAll(p.cfg.ActorSystem)
 }
 
-// deleteActiveChanCloser removes the chan closer for the given channel ID and
-// also unregisters any RBF close actor associated with the channel point from
-// the actor system. Callers should prefer this over calling
-// activeChanCloses.Delete directly so the actor registry stays in sync with
-// the active closers map.
+// deleteActiveChanCloser retires the active closer for the given channel ID,
+// releasing every resource that closer owns regardless of which variant it
+// is. Retiring is only correct in one place: a closer is valid only for the
+// channel and link that created it, and a closer left behind can still be
+// handed messages for a channel that no longer exists.
+//
+// The released resources are the active-closer entry, the RBF close actor
+// registered with the actor system, and, for an RBF closer, the state
+// machine and the router endpoint it registered. Callers should prefer this
+// over calling activeChanCloses.Delete directly so none of them can drift
+// out of sync with the active closers map.
+func (p *Brontide) retireChanCloserResources(chanID lnwire.ChannelID,
+	chanPoint wire.OutPoint) {
+
+	// Take the closer out of the map first. Everything below is done once
+	// per closer, so this also makes a second retirement of the same
+	// channel a no-op rather than a second teardown.
+	closer, found := p.activeChanCloses.LoadAndDelete(chanID)
+	if found {
+		closer.WhenRight(func(rbfCloser *chancloser.RbfChanCloser) {
+			// An RBF closer is a router endpoint as well as a state
+			// machine, so detach it from the router before stopping
+			// it. Otherwise it stays routable, and a close message
+			// matched by channel ID would still be delivered to a
+			// closer that the channel has already left behind.
+			//
+			// The router answers endpoint queries from the
+			// same loop that delivers messages to endpoints,
+			// and this can be reached from a closer's own
+			// goroutine, so neither step may block on the
+			// router or the two can wait on each other.
+			go func() {
+				p.msgRouter.WhenSome(func(r msgmux.Router) {
+					rbfName := rbfCloser.Name()
+					_ = r.UnregisterEndpoint(rbfName)
+				})
+
+				// Stopping blocks until the machine's
+				// goroutine exits, and that goroutine can
+				// reach this function itself when a
+				// transition fails. This mirrors how the
+				// machine stops itself on an error.
+				rbfCloser.Stop()
+			}()
+		})
+	}
+
+	p.unregisterRbfCloseActor(chanPoint)
+}
+
 func (p *Brontide) deleteActiveChanCloser(chanID lnwire.ChannelID,
 	chanPoint wire.OutPoint) {
 
-	p.activeChanCloses.Delete(chanID)
-	p.unregisterRbfCloseActor(chanPoint)
+	p.retireChanCloserResources(chanID, chanPoint)
+
+	// Tell any caller still waiting that the close is over. A caller that
+	// knows a different reason answers it before retiring the closer, so
+	// the claim below then finds nothing left to report and this is the
+	// fallback for the paths that retire a closer on their own.
+	p.abortRemainingCloseReqs(chanID, ErrCoopCloseAbortedByLinkFailure)
+}
+
+// abandonChanClosers answers every caller still waiting on this peer, and
+// retires every closer it owns. Neither may outlive the connection that
+// created it: an RBF closer left running stays registered with the router
+// and keeps a goroutine, and a caller left waiting is never answered.
+//
+// NOTE: MUST be called before the peer's context is cancelled, so that a
+// closer's own cancellation cannot be observed as the reason the close ended
+// before this walk has named the real one.
+func (p *Brontide) abandonChanClosers(abortErr error) {
+	// Collect first, then retire: retiring mutates the map being walked.
+	var closers []lnwire.ChannelID
+	p.activeChanCloses.Range(func(chanID lnwire.ChannelID,
+		_ chanCloserFsm) bool {
+
+		closers = append(closers, chanID)
+
+		return true
+	})
+
+	for _, chanID := range closers {
+		// Answer the caller first, so that retiring the closer below
+		// finds it already answered and leaves it alone.
+		p.notifyChanCloserOfAbort(chanID, abortErr, false)
+
+		// Retire the closer whether or not its point can be recovered.
+		// A closer whose point is unknown still holds a state machine
+		// and a router endpoint, so leaving it behind would keep a
+		// channel that no longer exists routable. A zero point
+		// unregisters no actor, which is what is wanted when the point
+		// cannot be recovered.
+		chanPoint, _ := p.chanPointForCloser(chanID)
+		p.deleteActiveChanCloser(chanID, chanPoint)
+	}
+}
+
+// chanPointForCloser returns the channel point a closer belongs to, so a
+// retirement walk does not depend on the channel still being present in any
+// other index. A closer whose point cannot be recovered is still retired;
+// only the actor lookup needs the point.
+func (p *Brontide) chanPointForCloser(chanID lnwire.ChannelID) (wire.OutPoint,
+	bool) {
+
+	if lnChan, ok := p.activeChannels.Load(chanID); ok && lnChan != nil {
+		return lnChan.ChannelPoint(), true
+	}
+
+	// The closer's own caller, when there is one, carries the point.
+	if closeReq := p.activeCloseReqs.peek(chanID); closeReq != nil &&
+		closeReq.ChanPoint != nil {
+
+		return *closeReq.ChanPoint, true
+	}
+
+	return wire.OutPoint{}, false
+}
+
+// reportRbfCloseErr reports a failed close to the caller the observer was
+// started for. The caller's record is taken first, so that the sweep another
+// path runs when the close finally resolves cannot deliver this caller a
+// second, contradictory outcome: resolving a request refuses a further
+// resolution, but the updates it carries are a separate channel that nothing
+// would refuse. Only the path that took the record reports.
+func (p *Brontide) reportRbfCloseErr(closeReq *htlcswitch.ChanClose,
+	err error) {
+
+	if closeReq == nil {
+		return
+	}
+
+	chanID := lnwire.NewChanIDFromOutPoint(*closeReq.ChanPoint)
+	if p.activeCloseReqs.takeIf(chanID, closeReq) == nil {
+		return
+	}
+
+	closeReq.CompleteErr(err)
+}
+
+// claimAndReportLegacyCloseSuccess resolves a locally initiated cooperative
+// close that has confirmed on chain, but only if this path is the one that
+// gets to answer the caller.
+//
+// A legacy caller is not in activeCloseReqs, so there is no record to take as
+// there is for an RBF caller. The request's own promise is what a retirement
+// completes when it aborts the close, so winning it here is what proves no
+// other path has already answered: an abort that got there first has resolved
+// the promise with its own error, and this report then delivers nothing rather
+// than telling the caller the close both failed and succeeded.
+//
+// The claim and the delivery are one step, not a readiness check followed by a
+// send: a retirement can land between the two, which is exactly the race this
+// closes.
+//
+// A request without a promise is delivered to as before, since nothing could
+// have claimed it.
+func claimAndReportLegacyCloseSuccess(
+	closeReq *htlcswitch.ChanClose, update *ChannelCloseUpdate) {
+
+	if closeReq.Err != nil &&
+		!closeReq.Err.Complete(fn.Ok[error](nil)) {
+
+		return
+	}
+
+	// The closing transaction is broadcast and confirms on chain whether
+	// or not the peer is still with us, so the peer's own shutdown
+	// deliberately does not abandon this delivery: dropping it would
+	// discard a close that actually succeeded.
+	select {
+	case closeReq.Updates <- update:
+
+	case <-closeReq.Done():
+	}
+}
+
+// reportRbfCloseSuccess reports a close that reached its close and confirmed
+// to every caller still waiting on the channel. The callers are taken before
+// anything is delivered, so a retirement racing this cannot answer one of them
+// with the opposite.
+//
+// The peer's shutdown deliberately does not abandon this: the closing
+// transaction has been broadcast and confirms on chain whether or not the peer
+// is still with us, so the outcome is a property of the chain, and the records
+// are already taken, so no other path could answer them.
+//
+// Every caller is answered by a goroutine of its own, and this call does not
+// wait for any of them. A caller that has stopped reading its updates, as a
+// blocked RPC stream can, must not be able to hold up the other callers or the
+// observer that reports this close: the buffer is small, so a caller that is
+// not reading is a full buffer, and waiting on one here would leave every
+// caller behind it unanswered and keep the observer from retiring the closer
+// it is watching, which is what the peer's shutdown waits on.
+//
+// The peer's shutdown deliberately does not bound a delivery. A confirmed close
+// belongs to the chain and outlives the peer, so a caller is still owed its
+// outcome after the peer has gone, and the delivery's only bound is the
+// caller's own lifetime: its context ends when nobody will read an outcome.
+//
+// NOTE: this must stay non-blocking, and must not be bound to the peer's
+// shutdown. Abandoning a delivery at shutdown would discard a close that
+// actually succeeded.
+func (p *Brontide) reportRbfCloseSuccess(chanID lnwire.ChannelID,
+	closingTxid chainhash.Hash) {
+
+	p.deliverRbfCloseUpdate(chanID, &ChannelCloseUpdate{
+		ClosingTxid: closingTxid[:],
+		Success:     true,
+	})
+}
+
+// reportRbfCloseFin tells every caller waiting on a close for the channel
+// that the close confirmed, along with the close outputs of the confirmed
+// transaction. See reportRbfCloseSuccess for the delivery rules.
+func (p *Brontide) reportRbfCloseFin(chanID lnwire.ChannelID,
+	closeFin *chancloser.CloseFin) {
+
+	p.deliverRbfCloseUpdate(chanID, rbfCloseFinUpdate(closeFin))
+}
+
+// deliverRbfCloseUpdate hands the final update of a confirmed close to every
+// caller waiting on a close for the channel, each in a goroutine of its own.
+func (p *Brontide) deliverRbfCloseUpdate(chanID lnwire.ChannelID,
+	update *ChannelCloseUpdate) {
+
+	for _, req := range p.activeCloseReqs.takeAll(chanID) {
+		// Deliver in a goroutine of this caller's own, so that a
+		// caller which is not reading cannot hold up the callers behind
+		// it or this call. This is deliberately not counted against the
+		// peer's shutdown: see the note above.
+		go func(req *htlcswitch.ChanClose) {
+			select {
+			case req.Updates <- update:
+				// End the request once the caller has been told
+				// how the close ended, so that a caller which
+				// derived a channel from it is not left waiting
+				// on a close that has finished.
+				req.CompleteErr(nil)
+
+			case <-req.Done():
+				// The caller has given up and will read
+				// nothing.
+			}
+		}(req)
+	}
+}
+
+// abortRemainingCloseReqs tells every caller still waiting on a close for the
+// channel that it will not complete, since the closer that would have finished
+// it is gone. Each caller is resolved, and resolution takes effect once, so a
+// caller another path already answered keeps that outcome.
+func (p *Brontide) abortRemainingCloseReqs(chanID lnwire.ChannelID,
+	abortErr error) {
+
+	for _, closeReq := range p.activeCloseReqs.takeAll(chanID) {
+		closeReq.CompleteErr(abortErr)
+	}
+}
+
+// releaseCloseReq gives up the caller's own record, for a caller that has gone
+// away and will not read an outcome. Giving up the record of a caller that
+// another path already resolved does nothing.
+func (p *Brontide) releaseCloseReq(chanID lnwire.ChannelID,
+	req *htlcswitch.ChanClose) {
+	// Giving up a record is taking it and discarding it. A caller that
+	// another path already resolved has no record left, and giving up
+	// nothing is nothing.
+	_ = p.activeCloseReqs.takeIf(chanID, req)
+}
+
+// claimAndAnswerRetiredCaller answers a caller whose record was recorded
+// after the closer watching the channel had already been retired. The
+// retirement takes the closer from the map before it answers the callers it
+// finds, so a record landing afterwards is answered by nobody and its caller
+// waits on a close nothing reaches.
+//
+// The record is taken first, so this answers the caller only when it wins
+// the record: if the retirement or the observer got there first, the caller
+// already has its outcome, and resolving it again would give it a second,
+// contradictory one.
+func (p *Brontide) claimAndAnswerRetiredCaller(chanID lnwire.ChannelID,
+	req *htlcswitch.ChanClose) {
+
+	if owned := p.activeCloseReqs.takeIf(chanID, req); owned != nil {
+		owned.CompleteErr(ErrCoopCloseAbortedByLinkFailure)
+	}
+}
+
+// notifyChanCloserOfAbort reports a terminal error to a locally initiated
+// cooperative close that is about to be retired, so its caller learns the
+// close will never complete instead of waiting on a request that nobody is
+// left to answer.
+//
+// Both closer variants are covered, because either can leave a caller
+// waiting. The legacy closer carries its own request; the RBF closer does
+// not, so its caller is tracked in activeCloseReqs. A closer we did not
+// initiate has no caller to notify and is left alone.
+//
+// `abortErr` is the reason the caller is told, since what ends a close is
+// not always a link failure.
+//
+// This is safe to call from any goroutine. Reading a closer's request is
+// safe because a closer's request is set once, when it is created, and never
+// replaced, and the state it carries is reset only on the goroutine that
+// owns the channel: when this runs on the channel manager's goroutine (the
+// link-failure path) it resets the channel inline, and when it runs anywhere
+// else (the disconnect path) it leaves that to the channel manager, which
+// resets the state of every channel it still owns as it drains.
+func (p *Brontide) notifyChanCloserOfAbort(chanID lnwire.ChannelID,
+	abortErr error, resetState bool) {
+
+	// Ask the legacy closer first: it carries its own request. A
+	// responder or a restored closer carries none.
+	chanCloserE, found := p.activeChanCloses.Load(chanID)
+	if found {
+		chanCloserE.WhenLeft(func(chanCloser *chancloser.ChanCloser) {
+			closeReq := chanCloser.CloseRequest()
+			if closeReq == nil {
+				return
+			}
+
+			// Clear the channel's closing flag, which the shutdown
+			// marked, when this runs on the goroutine that owns the
+			// channel. Every other teardown path resets it for the
+			// same reason, so leaving it set would make a later
+			// attempt to close this channel fail as already
+			// closing. A caller that does not own the channel
+			// leaves this to the channel manager, which resets the
+			// state of the channels it still owns as it drains.
+			if resetState {
+				chanCloser.Channel().ResetState()
+			}
+
+			closeReq.CompleteErr(abortErr)
+		})
+	}
+
+	// The RBF closer is not reachable through the map entry above, so
+	// take its caller from the tracking map instead.
+	p.abortRemainingCloseReqs(chanID, abortErr)
 }
 
 // unregisterRbfCloseActors removes any RBF close actors registered for this
@@ -2316,6 +2806,25 @@ out:
 			}
 		}
 
+		// Count before routing because endpoints may consume Pings.
+		// Valid requests pay proportionally for their Pong bytes, while
+		// oversized no-reply requests still consume one flood token.
+		ping, ok := nextMsg.(*lnwire.Ping)
+		if ok && !p.pingLimiter.AllowN(
+			time.Now(), calcPingCost(ping),
+		) {
+
+			p.storeError(errPingFlood)
+			p.log.Warnf("%v", errPingFlood)
+
+			// Stop Ping management before peer cancellation.
+			// Keep queue handling active so a Ping send can finish
+			// through outgoingQueue without deadlock.
+			p.Disconnect(errPingFlood)
+
+			break out
+		}
+
 		// If a message router is active, then we'll try to have it
 		// handle this message. If it can, then we're able to skip the
 		// rest of the message handling logic.
@@ -2355,8 +2864,9 @@ out:
 				continue
 			}
 
-			// Next, we'll send over the amount of specified pong
-			// bytes.
+			// BOLT 1 requires a Pong of the requested size for
+			// every Ping below the size ceiling. The request flood
+			// limiter above disconnects abusive peers first.
 			pong := lnwire.NewPong(p.cfg.PongBuf[0:msg.NumPongBytes])
 			p.queueMsg(pong, nil)
 
@@ -3084,62 +3594,84 @@ out:
 func (p *Brontide) queueHandler() {
 	defer p.cg.WgDone()
 
-	// priorityMsgs holds an in order list of messages deemed high-priority
-	// to be added to the sendQueue. This predominately includes messages
-	// from the funding manager and htlcswitch.
-	priorityMsgs := list.New()
-
-	// lazyMsgs holds an in order list of messages deemed low-priority to be
-	// added to the sendQueue only after all high-priority messages have
-	// been queued. This predominately includes messages from the gossiper.
-	lazyMsgs := list.New()
+	queue := newMsgQueue(p.queueLimits)
 
 	for {
-		// Examine the front of the priority queue, if it is empty check
-		// the low priority queue.
-		elem := priorityMsgs.Front()
-		if elem == nil {
-			elem = lazyMsgs.Front()
+		elem, next := queue.front()
+
+		// A nil channel disables this select case while the queue is
+		// empty. Incoming messages therefore use one generic path
+		// whether or not a message is ready for writeHandler.
+		var sendQueue chan outgoingMsg
+		if elem != nil {
+			sendQueue = p.sendQueue
 		}
 
-		if elem != nil {
-			front := elem.Value.(outgoingMsg)
+		select {
+		case sendQueue <- next:
+			queue.pop(elem)
 
-			// There's an element on the queue, try adding
-			// it to the sendQueue. We also watch for
-			// messages on the outgoingQueue, in case the
-			// writeHandler cannot accept messages on the
-			// sendQueue.
-			select {
-			case p.sendQueue <- front:
-				if front.priority {
-					priorityMsgs.Remove(elem)
-				} else {
-					lazyMsgs.Remove(elem)
-				}
-			case msg := <-p.outgoingQueue:
-				if msg.priority {
-					priorityMsgs.PushBack(msg)
-				} else {
-					lazyMsgs.PushBack(msg)
-				}
-			case <-p.cg.Done():
-				return
+		case msg := <-p.outgoingQueue:
+			if queue.push(msg) {
+				continue
 			}
-		} else {
-			// If there weren't any messages to send to the
-			// writeHandler, then we'll accept a new message
-			// into the queue from outside sub-systems.
-			select {
-			case msg := <-p.outgoingQueue:
-				if msg.priority {
-					priorityMsgs.PushBack(msg)
-				} else {
-					lazyMsgs.PushBack(msg)
-				}
-			case <-p.cg.Done():
-				return
+
+			// push leaves a rejected message unretained. Include it
+			// in the totals, then return its typed error before
+			// disconnecting.
+			p.failQueueOverflow(
+				msg, queue.numMsgs+1,
+				queue.numBytes+msg.queueCost,
+			)
+
+			return
+
+		case <-p.cg.Done():
+			return
+		}
+	}
+}
+
+// failQueueOverflow reports the rejected message's wrapped sentinel, tears the
+// connection down after the outgoing queue reaches a bound, and keeps that
+// queue serviced until teardown completes. Messages already admitted to the
+// local queue can be abandoned without individual replies; synchronous callers
+// then unblock through peer cancellation. This avoids blocking an arbitrary
+// producer and prevents subsystem-wide backpressure.
+//
+// NOTE: This blocks until the peer's context is cancelled, so it must be
+// called from the queueHandler goroutine itself.
+func (p *Brontide) failQueueOverflow(msg outgoingMsg, numQueued,
+	queuedBytes int) {
+
+	err := fmt.Errorf("%w: messages=%d, bytes=%d", errQueueOverflow,
+		numQueued, queuedBytes)
+
+	// The triggering message was never retained, so it cannot reach the
+	// write handler. A buffered response lets its synchronous SendMessage
+	// caller observe the precise overload error before teardown begins.
+	if msg.errChan != nil {
+		msg.errChan <- err
+	}
+
+	p.storeError(err)
+	p.log.Warnf("%v", err)
+
+	// Disconnect gets its own goroutine because we have to keep draining.
+	// Every message producer parks on outgoingQueue until the peer context
+	// is cancelled, and Disconnect waits on the ping manager before that
+	// cancellation. Walking away now could wedge both goroutines.
+	go p.Disconnect(err)
+
+	for {
+		select {
+		case msg := <-p.outgoingQueue:
+			if msg.errChan != nil {
+				msg.errChan <- lnpeer.ErrPeerExiting
 			}
+
+		case <-p.cg.Done():
+			return
 		}
 	}
 }
@@ -3169,8 +3701,17 @@ func (p *Brontide) queueMsgLazy(msg lnwire.Message, errChan chan error) {
 func (p *Brontide) queue(priority bool, msg lnwire.Message,
 	errChan chan error) {
 
+	// Compute retained-memory accounting at the producer boundary so the
+	// queue handles only generic cost metadata, never wire message types.
+	queuedMsg := outgoingMsg{
+		priority:  priority,
+		msg:       msg,
+		errChan:   errChan,
+		queueCost: p.queueLimits.msgCost(msg),
+	}
+
 	select {
-	case p.outgoingQueue <- outgoingMsg{priority, msg, errChan}:
+	case p.outgoingQueue <- queuedMsg:
 	case <-p.cg.Done():
 		p.log.Tracef("Peer shutting down, could not enqueue msg: %v.",
 			lnutils.SpewLogClosure(msg))
@@ -3198,7 +3739,7 @@ func (p *Brontide) ChannelSnapshots() []*channeldb.ChannelSnapshot {
 
 		// We'll only return a snapshot for channels that are
 		// *immediately* available for routing payments over.
-		if activeChan.RemoteNextRevocation() == nil {
+		if activeChan.RemoteNextRevocation().IsNone() {
 			return nil
 		}
 
@@ -3278,7 +3819,7 @@ out:
 		// We've received a link failure from a link that was added to
 		// the switch. This will initiate the teardown of the link, and
 		// initiate any on-chain closures if necessary.
-		case failure := <-p.linkFailures:
+		case failure := <-p.linkFailures.ChanOut():
 			p.handleLinkFailure(failure)
 
 		// We've received a new cooperative channel closure related
@@ -3670,17 +4211,30 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 		return nil, err
 	}
 
-	// A close tx was already broadcast and this channel can't use RBF
-	// coop close, so all we can do is wait for it to confirm.
-	if err == nil && !p.rbfCoopCloseAllowed(c.ChanType) {
+	chanID := lnwire.NewChanIDFromOutPoint(c.FundingOutpoint)
+
+	broadcast := err == nil
+	shutdownInfo, err := c.ShutdownInfo()
+	if err != nil && !errors.Is(err, channeldb.ErrNoShutdownInfo) {
+		return nil, err
+	}
+
+	useRbf, resumeErr := resumeRbfCoopClose(
+		p.rbfCoopCloseAllowed(chanID, c.ChanType),
+		c.ChanType.HasTapscriptRoot(), broadcast, shutdownInfo,
+	)
+	if resumeErr != nil {
+		return nil, resumeErr
+	}
+
+	// Let the chain arbitrator rebroadcast a legacy close and wait for
+	// confirmation. Its auxiliary settlement data must stay intact.
+	if broadcast && !useRbf {
 		return nil, nil
 	}
 
-	chanID := lnwire.NewChanIDFromOutPoint(c.FundingOutpoint)
-
 	var deliveryScript []byte
 
-	shutdownInfo, err := c.ShutdownInfo()
 	switch {
 	// We have previously stored the delivery script that we need to use
 	// in the shutdown message. Re-use this script.
@@ -3688,10 +4242,6 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 		shutdownInfo.WhenSome(func(info channeldb.ShutdownInfo) {
 			deliveryScript = info.DeliveryScript.Val
 		})
-
-	// An error other than ErrNoShutdownInfo was returned
-	case !errors.Is(err, channeldb.ErrNoShutdownInfo):
-		return nil, err
 
 	case errors.Is(err, channeldb.ErrNoShutdownInfo):
 		deliveryScript = c.LocalShutdownScript
@@ -3710,7 +4260,7 @@ func (p *Brontide) restartCoopClose(lnChan *lnwallet.LightningChannel) (
 	// If the new RBF co-op close is negotiated and usable for this
 	// channel, then we'll init and start that state machine, skipping the
 	// steps for the negotiate machine below.
-	if p.rbfCoopCloseAllowed(c.ChanType) {
+	if useRbf {
 		_, err := p.initRbfChanCloser(lnChan)
 		if err != nil {
 			return nil, fmt.Errorf("unable to init rbf chan "+
@@ -3889,11 +4439,14 @@ func (p *Brontide) initNegotiateChanCloser(req *htlcswitch.ChanClose,
 			"disabled: %v", link.ChanID())
 	}
 
-	link.OnCommitOnce(htlcswitch.Outgoing, func() {
+	ctx, cancel := p.cg.Create(context.Background())
+	defer cancel()
+
+	err = link.OnCommitOnce(ctx, htlcswitch.Outgoing, func() {
 		p.queueMsg(shutdownMsg, nil)
 	})
 
-	return nil
+	return err
 }
 
 // ChooseAddr returns the provided address if it is non-zero length, otherwise
@@ -3913,6 +4466,18 @@ func (p *Brontide) observeRbfCloseUpdates(chanCloser *chancloser.RbfChanCloser,
 	closeReq *htlcswitch.ChanClose,
 	coopCloseStates chancloser.RbfStateSub) {
 
+	p.observeRbfCloseUpdatesWithSeq(
+		chanCloser, closeReq, coopCloseStates, 0,
+	)
+}
+
+// observeRbfCloseUpdatesWithSeq observes state transitions for a single RPC
+// caller and cancels any buffered fee bump identified by bumpSeq if the caller
+// exits before it is sent.
+func (p *Brontide) observeRbfCloseUpdatesWithSeq(
+	chanCloser *chancloser.RbfChanCloser, closeReq *htlcswitch.ChanClose,
+	coopCloseStates chancloser.RbfStateSub, bumpSeq uint64) {
+
 	newStateChan := coopCloseStates.NewItemCreated.ChanOut()
 	defer chanCloser.RemoveStateSub(coopCloseStates)
 
@@ -3922,11 +4487,11 @@ func (p *Brontide) observeRbfCloseUpdates(chanCloser *chancloser.RbfChanCloser,
 	)
 
 	maybeNotifyTxBroadcast := func(state chancloser.AsymmetricPeerState,
-		party lntypes.ChannelParty) {
+		party lntypes.ChannelParty) bool {
 
 		// First, check to see if we have an error to report to the
-		// caller. If so, then we''ll return that error and exit, as the
-		// stream will exit as well.
+		// caller. If so, then we'll report it and signal the observer
+		// to exit immediately.
 		if closeErr, ok := state.(*chancloser.CloseErr); ok {
 			// We hit an error during the last state transition, so
 			// we'll extract the error then send it to the
@@ -3936,13 +4501,9 @@ func (p *Brontide) observeRbfCloseUpdates(chanCloser *chancloser.RbfChanCloser,
 			peerLog.Warnf("ChannelPoint(%v): encountered close "+
 				"err: %v", closeReq.ChanPoint, err)
 
-			select {
-			case closeReq.Err <- err:
-			case <-closeReq.Ctx.Done():
-			case <-p.cg.Done():
-			}
+			p.reportRbfCloseErr(closeReq, err)
 
-			return
+			return true
 		}
 
 		closePending, ok := state.(*chancloser.ClosePending)
@@ -3950,7 +4511,7 @@ func (p *Brontide) observeRbfCloseUpdates(chanCloser *chancloser.RbfChanCloser,
 		// If this isn't the close pending state, we aren't at the
 		// terminal state yet.
 		if !ok {
-			return
+			return false
 		}
 
 		// Only notify if the fee rate is greater.
@@ -3962,7 +4523,7 @@ func (p *Brontide) observeRbfCloseUpdates(chanCloser *chancloser.RbfChanCloser,
 				"a higher fee rate of %v", closeReq.ChanPoint,
 				newFeeRate, lastFeeRate)
 
-			return
+			return false
 		}
 
 		feeRate := closePending.FeeRate
@@ -3984,15 +4545,17 @@ func (p *Brontide) observeRbfCloseUpdates(chanCloser *chancloser.RbfChanCloser,
 				),
 			}:
 
-			case <-closeReq.Ctx.Done():
-				return
+			case <-closeReq.Done():
+				return false
 
 			case <-p.cg.Done():
-				return
+				return false
 			}
 		}
 
 		lastTxids.SetForParty(party, closingTxid)
+
+		return false
 	}
 
 	peerLog.Infof("Observing RBF close updates for channel %v",
@@ -4013,44 +4576,81 @@ func (p *Brontide) observeRbfCloseUpdates(chanCloser *chancloser.RbfChanCloser,
 				// Each side may have gained a new co-op close
 				// tx, so we'll examine both to see if they've
 				// changed.
-				maybeNotifyTxBroadcast(
+				localDone := maybeNotifyTxBroadcast(
 					peerState.GetForParty(lntypes.Local),
 					lntypes.Local,
 				)
-				maybeNotifyTxBroadcast(
+				if localDone {
+					return
+				}
+				remoteDone := maybeNotifyTxBroadcast(
 					peerState.GetForParty(lntypes.Remote),
 					lntypes.Remote,
 				)
+				if remoteDone {
+					return
+				}
 
 			// Otherwise, if we're transition to CloseFin, then we
 			// know that we're done.
 			case *chancloser.CloseFin:
-				// To clean up, we'll remove the chan closer
-				// from the active map, and send the final
-				// update to the client.
-				closingTxid := closeState.ConfirmedTx.TxHash()
-				if closeReq != nil {
-					closeReq.Updates <- &ChannelCloseUpdate{
-						ClosingTxid: closingTxid[:],
-						Success:     true,
-					}
-				}
-				chanID := lnwire.NewChanIDFromOutPoint(
-					*closeReq.ChanPoint,
-				)
-				p.deleteActiveChanCloser(
-					chanID, *closeReq.ChanPoint,
-				)
-
+				// The per-closer lifecycle sentinel owns final,
+				// success delivery, and channel/link teardown
+				// so local and remote closes clean up equally.
 				return
 			}
 
-		case <-closeReq.Ctx.Done():
+		case <-chanCloser.Done():
+			return
+
+		// The caller is gone: either it cancelled, or the peer is
+		// shutting down. Nothing will read an outcome, so give up the
+		// record rather than leaving it for a retirement to find and
+		// answer forever.
+		case <-closeReq.Done():
+			chanID := lnwire.NewChanIDFromOutPoint(
+				*closeReq.ChanPoint,
+			)
+			p.releaseCloseReq(chanID, closeReq)
+			if bumpSeq != 0 {
+				ctx, cancel := p.cg.Create(context.Background())
+				chanCloser.SendEvent(
+					ctx, &chancloser.CancelPendingOffer{
+						Seq: bumpSeq,
+					},
+				)
+				cancel()
+			}
+
 			return
 
 		case <-p.cg.Done():
+			chanID := lnwire.NewChanIDFromOutPoint(
+				*closeReq.ChanPoint,
+			)
+			p.releaseCloseReq(chanID, closeReq)
+
 			return
 		}
+	}
+}
+
+// rbfCloseFinUpdate maps the terminal state of the RBF close state
+// machine to the final update sent to the caller that requested the close.
+func rbfCloseFinUpdate(
+	closeFin *chancloser.CloseFin) *ChannelCloseUpdate {
+
+	var closingTxid chainhash.Hash
+	if closeFin.ConfirmedTx != nil {
+		closingTxid = closeFin.ConfirmedTx.TxHash()
+	}
+
+	return &ChannelCloseUpdate{
+		ClosingTxid:       closingTxid[:],
+		Success:           true,
+		LocalCloseOutput:  closeFin.LocalCloseOutput,
+		RemoteCloseOutput: closeFin.RemoteCloseOutput,
+		AuxOutputs:        closeFin.AuxOutputs,
 	}
 }
 
@@ -4097,20 +4697,49 @@ func (c *chanErrorReporter) ReportError(chanErr error) {
 			err)
 	}
 
+	// Capture the point before aborting callers so actor cleanup can still
+	// find it if the channel is already gone from activeChannels. Take the
+	// failed closer out of activeChanCloses and answer any waiting callers
+	// before re-initializing so callers never lose their observer when the
+	// stopped FSM exits and cannot bind to the stopped closer.
+	chanPoint, _ := c.peer.chanPointForCloser(c.chanID)
+	oldCloser, hadCloser := c.peer.activeChanCloses.LoadAndDelete(c.chanID)
+	c.peer.abortRemainingCloseReqs(c.chanID, chanErr)
+
 	// After we send the error message to the peer, we'll re-initialize the
 	// coop close state machine as they may send a shutdown message to
 	// retry the coop close.
 	lnChan, ok := c.peer.activeChannels.Load(c.chanID)
-	if !ok {
+	if !ok || lnChan == nil {
+		if ok && lnChan == nil {
+			c.peer.log.Debugf("channel %v is pending, not "+
+				"re-initializing coop close state machine",
+				c.chanID)
+		}
+		if hadCloser {
+			c.peer.unregisterRbfCloseActor(chanPoint)
+			oldCloser.WhenRight(func(r *chancloser.RbfChanCloser) {
+				go func() {
+					c.peer.msgRouter.WhenSome(func(m msgmux.Router) { //nolint:ll
+						_ = m.UnregisterEndpoint(
+							r.Name(),
+						)
+					})
+					r.Stop()
+				}()
+			})
+		}
+
 		return
 	}
 
-	if lnChan == nil {
-		c.peer.log.Debugf("channel %v is pending, not "+
-			"re-initializing coop close state machine",
-			c.chanID)
-
-		return
+	// Stop the old FSM asynchronously without unregistering from
+	// msgRouter, since initRbfChanCloser below synchronously replaces the
+	// same endpoint.
+	if hadCloser {
+		oldCloser.WhenRight(func(r *chancloser.RbfChanCloser) {
+			go r.Stop()
+		})
 	}
 
 	if _, err := c.peer.initRbfChanCloser(lnChan); err != nil {
@@ -4123,27 +4752,26 @@ func (c *chanErrorReporter) ReportError(chanErr error) {
 	}
 }
 
-// chanFlushEventSentinel is used to send the RBF coop close state machine the
-// channel flushed event. We'll wait until the state machine enters the
-// ChannelFlushing state, then request the link to send the event once flushed.
+// rbfCloserLifecycleSentinel watches the lifecycle of a single RBF chan closer
+// state machine: it notifies the link to emit ChannelFlushed once when the
+// closer enters ChannelFlushing, and tears down the closer, active channel, and
+// switch link once the closer reaches CloseFin.
 //
 // NOTE: This MUST be run as a goroutine.
-func (p *Brontide) chanFlushEventSentinel(chanCloser *chancloser.RbfChanCloser,
+func (p *Brontide) rbfCloserLifecycleSentinel(
+	chanCloser *chancloser.RbfChanCloser,
 	link htlcswitch.ChannelUpdateHandler,
-	channel *lnwallet.LightningChannel) {
+	channel *lnwallet.LightningChannel,
+	coopCloseStates chancloser.RbfStateSub) {
 
 	defer p.cg.WgDone()
-
-	// If there's no link, then the channel has already been flushed, so we
-	// don't need to continue.
-	if link == nil {
-		return
-	}
-
-	coopCloseStates := chanCloser.RegisterStateEvents()
 	defer chanCloser.RemoveStateSub(coopCloseStates)
 
+	ctx, cancel := p.cg.Create(context.Background())
+	defer cancel()
+
 	newStateChan := coopCloseStates.NewItemCreated.ChanOut()
+	flushRegistered := false
 
 	sendChanFlushed := func() {
 		chanState := channel.StateSnapshot()
@@ -4156,15 +4784,11 @@ func (p *Brontide) chanFlushEventSentinel(chanCloser *chancloser.RbfChanCloser,
 			LocalBalance:  chanState.LocalBalance,
 			RemoteBalance: chanState.RemoteBalance,
 		}
-		ctx := context.Background()
 		chanCloser.SendEvent(ctx, &chancloser.ChannelFlushed{
 			ShutdownBalances: chanBalances,
 		})
 	}
 
-	// We'll wait until the channel enters the ChannelFlushing state. We
-	// exit after a success loop. As after the first RBF iteration, the
-	// channel will always be flushed.
 	for {
 		select {
 		case newState, ok := <-newStateChan:
@@ -4172,19 +4796,39 @@ func (p *Brontide) chanFlushEventSentinel(chanCloser *chancloser.RbfChanCloser,
 				return
 			}
 
-			if _, ok := newState.(*chancloser.ChannelFlushing); ok {
+			switch closeState := newState.(type) {
+			case *chancloser.ChannelFlushing:
+				if link == nil || flushRegistered {
+					continue
+				}
+				flushRegistered = true
+
 				peerLog.Infof("ChannelPoint(%v): rbf coop "+
 					"close is awaiting a flushed state, "+
-					"registering with link..., ",
+					"registering with link...",
 					channel.ChannelPoint())
 
-				// Request the link to send the event once the
-				// channel is flushed. We only need this event
-				// sent once, so we can exit now.
-				link.OnFlushedOnce(sendChanFlushed)
+				_ = link.OnFlushedOnce(ctx, sendChanFlushed)
+
+			case *chancloser.CloseFin:
+				chanPoint := channel.ChannelPoint()
+				chanID := lnwire.NewChanIDFromOutPoint(
+					chanPoint,
+				)
+
+				// Retire the closer from activeChanCloses
+				// before delivering success so a concurrent
+				// caller cannot register after takeAll and be
+				// left stranded.
+				p.retireChanCloserResources(chanID, chanPoint)
+				p.reportRbfCloseFin(chanID, closeState)
+				p.WipeChannel(&chanPoint)
 
 				return
 			}
+
+		case <-chanCloser.Done():
+			return
 
 		case <-p.cg.Done():
 			return
@@ -4198,12 +4842,13 @@ func (p *Brontide) chanFlushEventSentinel(chanCloser *chancloser.RbfChanCloser,
 func (p *Brontide) initRbfChanCloser(
 	channel *lnwallet.LightningChannel) (*chancloser.RbfChanCloser, error) {
 
-	// Aux channels can't use the RBF coop close flow, as the state
-	// machine doesn't invoke the aux closer hooks needed to construct an
-	// aux-aware close transaction.
-	if channel.ChanType().HasTapscriptRoot() {
+	// Aux channels need an aux closer to construct an aux-aware close
+	// transaction, so we refuse to create an RBF closer without one.
+	if channel.ChanType().HasTapscriptRoot() &&
+		p.cfg.AuxChanCloser.IsNone() {
+
 		return nil, fmt.Errorf("ChannelPoint(%v): RBF coop close "+
-			"not supported for aux channels",
+			"of aux channel requires an aux closer",
 			channel.ChannelPoint())
 	}
 
@@ -4269,8 +4914,11 @@ func (p *Brontide) initRbfChanCloser(
 		NewDeliveryScript: func() (lnwire.DeliveryAddress, error) {
 			return p.genDeliveryScript()
 		},
-		FeeEstimator: &chancloser.SimpleCoopFeeEstimator{},
-		CloseSigner:  channel,
+		FeeEstimator:            &chancloser.SimpleCoopFeeEstimator{},
+		AuxCloser:               p.cfg.AuxChanCloser,
+		ChanInfo:                channel,
+		DeliveryAddrInternalKey: p.deliveryAddrInternalKey,
+		CloseSigner:             channel,
 		ChanObserver: newChanObserver(
 			channel, link, p.cfg.ChanStatusMgr,
 		),
@@ -4312,6 +4960,7 @@ func (p *Brontide) initRbfChanCloser(
 
 	ctx := context.Background()
 	chanCloser := protofsm.NewStateMachine(protoCfg)
+	coopCloseStates := chanCloser.RegisterStateEvents()
 	chanCloser.Start(ctx)
 
 	// Finally, we'll register this new endpoint with the message router so
@@ -4322,6 +4971,7 @@ func (p *Brontide) initRbfChanCloser(
 		return r.RegisterEndpoint(&chanCloser)
 	})
 	if err != nil {
+		chanCloser.RemoveStateSub(coopCloseStates)
 		chanCloser.Stop()
 
 		return nil, fmt.Errorf("unable to register endpoint for co-op "+
@@ -4342,6 +4992,7 @@ func (p *Brontide) initRbfChanCloser(
 			channel.ChannelPoint(), p, p.cfg.ActorSystem,
 		)
 		if err := actorWrapper.registerActor(); err != nil {
+			chanCloser.RemoveStateSub(coopCloseStates)
 			chanCloser.Stop()
 			p.deleteActiveChanCloser(
 				chanID, channel.ChannelPoint(),
@@ -4353,10 +5004,11 @@ func (p *Brontide) initRbfChanCloser(
 	}
 
 	// Now that we've created the rbf closer state machine, we'll launch a
-	// new goroutine to eventually send in the ChannelFlushed event once
-	// needed.
+	// new goroutine to manage flushing and CloseFin teardown.
 	p.cg.WgAdd(1)
-	go p.chanFlushEventSentinel(&chanCloser, link, channel)
+	go p.rbfCloserLifecycleSentinel(
+		&chanCloser, link, channel, coopCloseStates,
+	)
 
 	return &chanCloser, nil
 }
@@ -4384,6 +5036,22 @@ func shutdownStartFeeRate(s shutdownInit) fn.Option[chainfee.SatPerKWeight] {
 	})(s)
 
 	return fn.FlattenOption(feeRateOpt)
+}
+
+// shutdownStartCtx returns the caller context from an RPC close request, or
+// context.Background() for a restart-initiated shutdown.
+func shutdownStartCtx(s shutdownInit) context.Context {
+	var reqOpt fn.Option[*htlcswitch.ChanClose]
+	whenRPCShutdown(s, func(req *htlcswitch.ChanClose) {
+		reqOpt = fn.Some(req)
+	})
+
+	req := reqOpt.UnwrapOr(nil)
+	if req != nil && req.Ctx != nil {
+		return req.Ctx
+	}
+
+	return context.Background()
 }
 
 // shutdownStartAddr returns the delivery address that should be used when
@@ -4433,60 +5101,9 @@ func newRPCShutdownInit(req *htlcswitch.ChanClose) shutdownInit {
 	)
 }
 
-// waitUntilRbfCoastClear waits until the RBF co-op close state machine has
-// advanced to a terminal state before attempting another fee bump.
-func waitUntilRbfCoastClear(ctx context.Context,
-	rbfCloser *chancloser.RbfChanCloser) error {
-
-	coopCloseStates := rbfCloser.RegisterStateEvents()
-	newStateChan := coopCloseStates.NewItemCreated.ChanOut()
-	defer rbfCloser.RemoveStateSub(coopCloseStates)
-
-	isTerminalState := func(newState chancloser.RbfState) bool {
-		// If we're not in the negotiation sub-state, then we aren't at
-		// the terminal state yet.
-		state, ok := newState.(*chancloser.ClosingNegotiation)
-		if !ok {
-			return false
-		}
-
-		localState := state.PeerState.GetForParty(lntypes.Local)
-
-		// If this isn't the close pending state, we aren't at the
-		// terminal state yet.
-		_, ok = localState.(*chancloser.ClosePending)
-
-		return ok
-	}
-
-	// Before we enter the subscription loop below, check to see if we're
-	// already in the terminal state.
-	rbfState, err := rbfCloser.CurrentState()
-	if err != nil {
-		return err
-	}
-	if isTerminalState(rbfState) {
-		return nil
-	}
-
-	peerLog.Debugf("Waiting for RBF iteration to complete...")
-
-	for {
-		select {
-		case newState := <-newStateChan:
-			if isTerminalState(newState) {
-				return nil
-			}
-
-		case <-ctx.Done():
-			return fmt.Errorf("context canceled")
-		}
-	}
-}
-
 // startRbfChanCloser kicks off the co-op close process using the new RBF based
 // co-op close protocol. This is called when we're the one that's initiating
-// the cooperative channel close.
+// the cooperative channel close, or requesting a fee bump.
 //
 // TODO(roasbeef): just accept the two shutdown pointer params instead??
 func (p *Brontide) startRbfChanCloser(shutdown shutdownInit,
@@ -4501,45 +5118,58 @@ func (p *Brontide) startRbfChanCloser(shutdown shutdownInit,
 			chanPoint)
 	}
 
-	defaultFeePerKw, err := shutdownStartFeeRate(
-		shutdown,
-	).UnwrapOrFuncErr(func() (chainfee.SatPerKWeight, error) {
-		return p.cfg.FeeEstimator.EstimateFeePerKW(
-			p.cfg.CoopCloseTargetConfs,
-		)
-	})
-	if err != nil {
-		return fmt.Errorf("unable to estimate fee: %w", err)
+	// A legacy closer cannot run this path, and WhenRight below would
+	// silently do nothing for it, leaving the caller that asked for this
+	// close waiting on a request nothing resolves. Report an error so the
+	// caller is answered instead.
+	if !chanCloser.IsRight() {
+		return fmt.Errorf("channel %v has no rbf chan closer",
+			chanPoint)
 	}
 
+	targetFeeOpt := fn.MapOption(func(fee chainfee.SatPerKWeight) chainfee.SatPerVByte { //nolint:ll
+		return fee.FeePerVByte()
+	})(shutdownStartFeeRate(shutdown))
+
 	chanCloser.WhenRight(func(rbfCloser *chancloser.RbfChanCloser) {
-		peerLog.Infof("ChannelPoint(%v): rbf-coop close requested, "+
-			"sending shutdown", chanPoint)
-
-		rbfState, err := rbfCloser.CurrentState()
-		if err != nil {
-			peerLog.Warnf("ChannelPoint(%v): unable to get "+
-				"current state for rbf-coop close: %v",
-				chanPoint, err)
-
-			return
-		}
+		peerLog.Infof("ChannelPoint(%v): rbf-coop close requested",
+			chanPoint)
 
 		coopCloseStates := rbfCloser.RegisterStateEvents()
+		var bumpSeq uint64
 
 		// Before we send our event below, we'll launch a goroutine to
-		// watch for the final terminal state to send updates to the RPC
-		// client. We only need to do this if there's an RPC caller.
+		// watch for updates and send them to the RPC client. We only
+		// need to do this if there's an RPC caller.
 		var rpcShutdown bool
 		whenRPCShutdown(shutdown, func(req *htlcswitch.ChanClose) {
 			rpcShutdown = true
+			bumpSeq = p.rbfBumpSeq.Add(1)
+			// Record the caller against the channel so that
+			// retiring the closer can tell it how the close
+			// ended. The RBF closer itself carries no request.
+			p.activeCloseReqs.add(chanID, req)
 
+			// The closer can be retired between the load above and
+			// this record landing. A retirement takes the closer
+			// from the map before it answers the callers it finds,
+			// so a record landing afterwards is answered by nobody
+			// and its caller waits on a close nothing reaches.
+			// Answer it here. The state subscription is dropped by
+			// hand, since no observer will run to drop it.
+			if !p.isSameLiveRbfCloser(chanID, rbfCloser) {
+				rbfCloser.RemoveStateSub(coopCloseStates)
+				p.claimAndAnswerRetiredCaller(chanID, req)
+
+				return
+			}
 			p.cg.WgAdd(1)
 			go func() {
 				defer p.cg.WgDone()
 
-				p.observeRbfCloseUpdates(
+				p.observeRbfCloseUpdatesWithSeq(
 					rbfCloser, req, coopCloseStates,
+					bumpSeq,
 				)
 			}()
 		})
@@ -4547,57 +5177,45 @@ func (p *Brontide) startRbfChanCloser(shutdown shutdownInit,
 		if !rpcShutdown {
 			defer rbfCloser.RemoveStateSub(coopCloseStates)
 		}
+		sendBaseCtx := shutdownStartCtx(shutdown)
 
-		ctx, _ := p.cg.Create(context.Background())
-		feeRate := defaultFeePerKw.FeePerVByte()
+		sendCtx, cancelSend := p.cg.Create(sendBaseCtx)
+		defer cancelSend()
 
-		// Depending on the state of the state machine, we'll either
-		// kick things off by sending shutdown, or attempt to send a new
-		// offer to the remote party.
-		switch rbfState.(type) {
-		// The channel is still active, so we'll now kick off the co-op
-		// close process by instructing it to send a shutdown message to
-		// the remote party.
-		case *chancloser.ChannelActive:
-			rbfCloser.SendEvent(
-				context.Background(),
-				&chancloser.SendShutdown{
-					IdealFeeRate: feeRate,
-					DeliveryAddr: shutdownStartAddr(
-						shutdown,
-					),
-				},
-			)
-
-		// If we haven't yet sent an offer (didn't have enough funds at
-		// the prior fee rate), or we've sent an offer, then we'll
-		// trigger a new offer event.
-		case *chancloser.ClosingNegotiation:
-			// Before we send the event below, we'll wait until
-			// we're in a semi-terminal state.
-			err := waitUntilRbfCoastClear(ctx, rbfCloser)
-			if err != nil {
-				peerLog.Warnf("ChannelPoint(%v): unable to "+
-					"wait for coast to clear: %v",
-					chanPoint, err)
-
-				return
-			}
-
-			event := chancloser.ProtocolEvent(
-				&chancloser.SendOfferEvent{
-					TargetFeeRate: feeRate,
-				},
-			)
-			rbfCloser.SendEvent(ctx, event)
-
-		default:
-			peerLog.Warnf("ChannelPoint(%v): unexpected state "+
-				"for rbf-coop close: %T", chanPoint, rbfState)
-		}
+		rbfCloser.SendEvent(sendCtx, &chancloser.LocalCloseReq{
+			DeliveryAddr:  shutdownStartAddr(shutdown),
+			TargetFeeRate: targetFeeOpt,
+			Seq:           bumpSeq,
+		})
 	})
 
 	return nil
+}
+
+// isSameLiveRbfCloser reports whether chanID is still mapped to rbfCloser and
+// that rbfCloser has not been asked to stop.
+func (p *Brontide) isSameLiveRbfCloser(chanID lnwire.ChannelID,
+	rbfCloser *chancloser.RbfChanCloser) bool {
+
+	current, live := p.activeChanCloses.Load(chanID)
+	if !live {
+		return false
+	}
+
+	var same bool
+	current.WhenRight(func(cur *chancloser.RbfChanCloser) {
+		same = cur == rbfCloser
+	})
+	if !same {
+		return false
+	}
+
+	select {
+	case <-rbfCloser.Done():
+		return false
+	default:
+		return true
+	}
 }
 
 // handleLocalCloseReq kicks-off the workflow to execute a cooperative or
@@ -4613,7 +5231,7 @@ func (p *Brontide) handleLocalCloseReq(req *htlcswitch.ChanClose) {
 		err := fmt.Errorf("unable to close channel, ChannelID(%v) is "+
 			"unknown", chanID)
 		p.log.Errorf(err.Error())
-		req.Err <- err
+		req.CompleteErr(err)
 
 		return
 	}
@@ -4624,13 +5242,20 @@ func (p *Brontide) handleLocalCloseReq(req *htlcswitch.ChanClose) {
 	// closure workflow.
 	case contractcourt.CloseRegular:
 		var err error
+		closer, hasCloser := p.activeChanCloses.Load(chanID)
 		switch {
+		case channel.ChanType().HasTapscriptRoot() && hasCloser &&
+			closer.IsLeft():
+
+			err = fmt.Errorf("legacy cooperative close " +
+				"already in progress")
+
 		// If this is the RBF coop state machine, then we'll instruct
 		// it to send the shutdown message. This also might be an RBF
 		// iteration, in which case we'll be obtaining a new
 		// transaction w/ a higher fee rate.
 		//
-		case p.rbfCoopCloseAllowed(channel.ChanType()):
+		case p.rbfCoopCloseAllowed(chanID, channel.ChanType()):
 			err = p.startRbfChanCloser(
 				newRPCShutdownInit(req), channel.ChannelPoint(),
 			)
@@ -4640,7 +5265,7 @@ func (p *Brontide) handleLocalCloseReq(req *htlcswitch.ChanClose) {
 
 		if err != nil {
 			p.log.Errorf(err.Error())
-			req.Err <- err
+			req.CompleteErr(err)
 		}
 
 	// A type of CloseBreach indicates that the counterparty has breached
@@ -4649,7 +5274,28 @@ func (p *Brontide) handleLocalCloseReq(req *htlcswitch.ChanClose) {
 		// TODO(roasbeef): no longer need with newer beach logic?
 		p.log.Infof("ChannelPoint(%v) has been breached, wiping "+
 			"channel", req.ChanPoint)
+
+		// A cooperative close may be under way on this channel, and
+		// the wipe below retires its closer, which also retires the
+		// closer's own copy of the caller's request. Answer that
+		// caller first, so it learns the channel was breached rather
+		// than being told the close was aborted by a link failure or
+		// never answered at all. This mirrors the link-failure path,
+		// which notifies before the same wipe.
+		chanID := lnwire.NewChanIDFromOutPoint(*req.ChanPoint)
+		p.notifyChanCloserOfAbort(
+			chanID, ErrCoopCloseAbortedByBreach, true,
+		)
+
 		p.WipeChannel(req.ChanPoint)
+
+		// The channel is gone, so the close is over as far as this
+		// caller is concerned. No closer owns the request, so leaving
+		// it unresolved would leave the caller waiting on a close that
+		// nothing is left to finish. A breach is named as itself rather
+		// than as a link failure: it is terminal rather than transient,
+		// and is not something a caller should retry.
+		req.CompleteErr(ErrCoopCloseAbortedByBreach)
 	}
 }
 
@@ -4659,7 +5305,6 @@ func (p *Brontide) handleLocalCloseReq(req *htlcswitch.ChanClose) {
 // force close if necessary.
 type linkFailureReport struct {
 	chanPoint   wire.OutPoint
-	chanID      lnwire.ChannelID
 	shortChanID lnwire.ShortChannelID
 	linkErr     htlcswitch.LinkFailureError
 }
@@ -4673,6 +5318,14 @@ func (p *Brontide) handleLinkFailure(failure linkFailureReport) {
 	// have access to it even after WipeChannel remove it from the map.
 	chanID := lnwire.NewChanIDFromOutPoint(failure.chanPoint)
 	lnChan, _ := p.activeChannels.Load(chanID)
+
+	// A locally initiated cooperative close may still be waiting on this
+	// channel. Wiping the channel retires its closer, so notify the caller
+	// before that happens, while the closer is still reachable. Otherwise
+	// the CloseChannel RPC blocks on a request whose only writer is gone.
+	p.notifyChanCloserOfAbort(
+		chanID, ErrCoopCloseAbortedByLinkFailure, true,
+	)
 
 	// We begin by wiping the link, which will remove it from the switch,
 	// such that it won't be attempted used for any more updates.
@@ -4691,14 +5344,7 @@ func (p *Brontide) handleLinkFailure(failure linkFailureReport) {
 		closeTx, err := p.cfg.ChainArb.ForceCloseContract(
 			failure.chanPoint,
 		)
-		if err != nil {
-			p.log.Errorf("unable to force close "+
-				"link(%v): %v", failure.shortChanID, err)
-		} else {
-			p.log.Infof("channel(%v) force "+
-				"closed with txid %v",
-				failure.shortChanID, closeTx.TxHash())
-		}
+		p.logForceCloseResult(failure.shortChanID, closeTx, err)
 	}
 
 	// If this is a permanent failure, we will mark the channel borked.
@@ -4726,12 +5372,12 @@ func (p *Brontide) handleLinkFailure(failure linkFailureReport) {
 		var networkMsg lnwire.Message
 		if failure.linkErr.Warning {
 			networkMsg = &lnwire.Warning{
-				ChanID: failure.chanID,
+				ChanID: chanID,
 				Data:   data,
 			}
 		} else {
 			networkMsg = &lnwire.Error{
-				ChanID: failure.chanID,
+				ChanID: chanID,
 				Data:   data,
 			}
 		}
@@ -4749,6 +5395,28 @@ func (p *Brontide) handleLinkFailure(failure linkFailureReport) {
 	if failure.linkErr.FailureAction == htlcswitch.LinkFailureDisconnect {
 		p.Disconnect(fmt.Errorf("link requested disconnect"))
 	}
+}
+
+// logForceCloseResult records the result of a force-close request. The
+// arbitrator can return no transaction when it waits for a remote close.
+func (p *Brontide) logForceCloseResult(shortChanID lnwire.ShortChannelID,
+	closeTx *wire.MsgTx, err error) {
+
+	if err != nil {
+		p.log.Errorf("unable to force close link(%v): %v",
+			shortChanID, err)
+
+		return
+	}
+	if closeTx == nil {
+		p.log.Warnf("no local close transaction for link(%v); "+
+			"waiting for remote close", shortChanID)
+
+		return
+	}
+
+	p.log.Infof("channel(%v) force closed with txid %v", shortChanID,
+		closeTx.TxHash())
 }
 
 // fetchLinkFromKeyAndCid fetches a link from the switch via the remote's
@@ -4795,19 +5463,22 @@ func (p *Brontide) finalizeChanClosure(chanCloser *chancloser.ChanCloser) {
 	// confirmation.
 	notifier := p.cfg.ChainNotifier
 
-	// If any error happens during waitForChanToClose, forward it to
-	// closeReq. If this channel closure is not locally initiated, closeReq
-	// will be nil, so just ignore the error.
-	errChan := make(chan error, 1)
+	// If any error happens while waiting for the close to confirm, it is
+	// reported to closeReq. The notification is reported through a callback
+	// rather than a channel, so there is no relay goroutine that a peer
+	// shutdown could stop before it forwards anything: once the closing
+	// transaction is broadcast, this outcome is a property of the chain,
+	// not of the peer.
+	onCloseErr := func(err error) {}
 	if closeReq != nil {
-		errChan = closeReq.Err
+		onCloseErr = closeReq.CompleteErr
 	}
 
 	closingTx, err := chanCloser.ClosingTx()
 	if err != nil {
 		if closeReq != nil {
 			p.log.Error(err)
-			closeReq.Err <- err
+			closeReq.CompleteErr(err)
 		}
 	}
 
@@ -4816,8 +5487,14 @@ func (p *Brontide) finalizeChanClosure(chanCloser *chancloser.ChanCloser) {
 	// If this is a locally requested shutdown, update the caller with a
 	// new event detailing the current pending state of this request.
 	if closeReq != nil {
-		closeReq.Updates <- &PendingUpdate{
+		select {
+		case closeReq.Updates <- &PendingUpdate{
 			Txid: closingTxid[:],
+		}:
+
+		case <-closeReq.Done():
+
+		case <-p.cg.Done():
 		}
 	}
 
@@ -4838,19 +5515,24 @@ func (p *Brontide) finalizeChanClosure(chanCloser *chancloser.ChanCloser) {
 	// Register for full confirmation to send the final update.
 	closeScript := closingTx.TxOut[0].PkScript
 	go WaitForChanToClose(
-		chanCloser.NegotiationHeight(), notifier, errChan,
+		chanCloser.NegotiationHeight(), notifier, onCloseErr,
 		&chanPoint, &closingTxid, closeScript, numConfs, func() {
 			// Respond to the local subsystem which requested the
 			// channel closure.
-			if closeReq != nil {
-				closeReq.Updates <- &ChannelCloseUpdate{
-					ClosingTxid:       closingTxid[:],
-					Success:           true,
+			if closeReq == nil {
+				return
+			}
+
+			claimAndReportLegacyCloseSuccess(
+				closeReq, &ChannelCloseUpdate{
+					ClosingTxid: closingTxid[:],
+					Success:     true,
+
 					LocalCloseOutput:  localOut,
 					RemoteCloseOutput: remoteOut,
 					AuxOutputs:        auxOut,
-				}
-			}
+				},
+			)
 		},
 	)
 }
@@ -4859,9 +5541,9 @@ func (p *Brontide) finalizeChanClosure(chanCloser *chancloser.ChanCloser) {
 // been detected as closed on chain and then concludes by executing the
 // following actions: the channel point will be sent over the settleChan, and
 // finally the callback will be executed. If any error is encountered within
-// the function, then it will be sent over the errChan.
+// the function, then onErr is called with it.
 func WaitForChanToClose(bestHeight uint32, notifier chainntnfs.ChainNotifier,
-	errChan chan error, chanPoint *wire.OutPoint,
+	onErr func(error), chanPoint *wire.OutPoint,
 	closingTxID *chainhash.Hash, closeScript []byte, numConfs uint32,
 	cb func()) {
 
@@ -4872,9 +5554,10 @@ func WaitForChanToClose(bestHeight uint32, notifier chainntnfs.ChainNotifier,
 		closingTxID, closeScript, numConfs, bestHeight,
 	)
 	if err != nil {
-		if errChan != nil {
-			errChan <- err
+		if onErr != nil {
+			onErr(err)
 		}
+
 		return
 	}
 
@@ -4899,6 +5582,10 @@ func WaitForChanToClose(bestHeight uint32, notifier chainntnfs.ChainNotifier,
 // the peer and the switch.
 func (p *Brontide) WipeChannel(chanPoint *wire.OutPoint) {
 	chanID := lnwire.NewChanIDFromOutPoint(*chanPoint)
+
+	// Retire any cooperative close state before removing the channel. A
+	// closer is only valid for the active channel and link that created it.
+	p.deleteActiveChanCloser(chanID, *chanPoint)
 
 	// Remove the entry and adjust the active-channel counter atomically
 	// via the helper; it skips the decrement for pending (nil) entries
@@ -5117,22 +5804,17 @@ func (p *Brontide) SendMessageLazy(sync bool, msgs ...lnwire.Message) error {
 // messages have been sent to the remote peer or an error is returned, otherwise
 // it returns immediately after queueing.
 func (p *Brontide) sendMessage(sync, priority bool, msgs ...lnwire.Message) error {
-	// Add all incoming messages to the outgoing queue. A list of error
-	// chans is populated for each message if the caller requested a sync
-	// send.
-	var errChans []chan error
+	// One channel covers the whole synchronous batch so a later rejection
+	// cannot be hidden behind an earlier message that is still pending. A
+	// slot per message keeps producers non-blocking if this caller returns
+	// after the first error.
+	var errChan chan error
 	if sync {
-		errChans = make([]chan error, 0, len(msgs))
+		errChan = make(chan error, len(msgs))
 	}
 	for _, msg := range msgs {
-		// If a sync send was requested, create an error chan to listen
-		// for an ack from the writeHandler.
-		var errChan chan error
-		if sync {
-			errChan = make(chan error, 1)
-			errChans = append(errChans, errChan)
-		}
-
+		// Queue every message with the shared result destination. Async
+		// sends retain a nil channel and therefore require no replies.
 		if priority {
 			p.queueMsg(msg, errChan)
 		} else {
@@ -5140,16 +5822,40 @@ func (p *Brontide) sendMessage(sync, priority bool, msgs ...lnwire.Message) erro
 		}
 	}
 
-	// Wait for all replies from the writeHandler. For async sends, this
-	// will be a NOP as the list of error chans is nil.
-	for _, errChan := range errChans {
+	// Async callers are complete once every message reaches outgoingQueue;
+	// only synchronous batches have acknowledgements to collect below.
+	if !sync {
+		return nil
+	}
+
+	// peerExitError drains results already published before cancellation.
+	// Overflow reports its sentinel before initiating teardown, so scanning
+	// past successful replies preserves that more precise batch failure.
+	peerExitError := func() error {
+		for {
+			select {
+			case err := <-errChan:
+				if err != nil {
+					return err
+				}
+			default:
+				return lnpeer.ErrPeerExiting
+			}
+		}
+	}
+
+	// Wait for every synchronous reply so an accepted prefix cannot make a
+	// partially rejected variadic send appear successful.
+	for range msgs {
 		select {
 		case err := <-errChan:
-			return err
+			if err != nil {
+				return err
+			}
 		case <-p.cg.Done():
-			return lnpeer.ErrPeerExiting
+			return peerExitError()
 		case <-p.cfg.Quit:
-			return lnpeer.ErrPeerExiting
+			return peerExitError()
 		}
 	}
 
@@ -5326,6 +6032,19 @@ func (p *Brontide) handleCloseMsg(msg *closeMsg) {
 	// We'll either continue negotiation, or halt.
 	switch typed := msg.msg.(type) {
 	case *lnwire.Shutdown:
+		ctx, cancel := p.cg.Create(context.Background())
+		defer cancel()
+
+		// A missing link only proves the channel has flushed when the
+		// channel state is clean. Link removal also happens on paths
+		// that do not retire the closer, so the closer alone is not
+		// evidence that the channel is done.
+		if link == nil && !chanCloser.Channel().IsChannelClean() {
+			handleErr(fmt.Errorf("channel is not clean"))
+
+			return
+		}
+
 		// Disable incoming adds immediately.
 		if link != nil && !link.DisableAdds(htlcswitch.Incoming) {
 			p.log.Warnf("Incoming link adds already disabled: %v",
@@ -5337,6 +6056,8 @@ func (p *Brontide) handleCloseMsg(msg *closeMsg) {
 			handleErr(err)
 			return
 		}
+
+		var hookErr error
 
 		oShutdown.WhenSome(func(msg lnwire.Shutdown) {
 			// If the link is nil it means we can immediately queue
@@ -5357,10 +6078,16 @@ func (p *Brontide) handleCloseMsg(msg *closeMsg) {
 			// When we have a Shutdown to send, we defer it till the
 			// next time we send a CommitSig to remain spec
 			// compliant.
-			link.OnCommitOnce(htlcswitch.Outgoing, func() {
-				p.queueMsg(&msg, nil)
-			})
+			hookErr = link.OnCommitOnce(
+				ctx, htlcswitch.Outgoing, func() {
+					p.queueMsg(&msg, nil)
+				},
+			)
 		})
+
+		if hookErr != nil {
+			return
+		}
 
 		// Without a link there's no commitment traffic left to drain,
 		// so the channel is already flushed as far as we're concerned.
@@ -5372,7 +6099,7 @@ func (p *Brontide) handleCloseMsg(msg *closeMsg) {
 
 		// Otherwise, we register a flush hook so we hear about it once
 		// the link finishes draining.
-		link.OnFlushedOnce(func() {
+		err = link.OnFlushedOnce(ctx, func() {
 			// Remove link in goroutine to prevent deadlock.
 			go p.cfg.Switch.RemoveLink(msg.cid)
 
@@ -5390,6 +6117,9 @@ func (p *Brontide) handleCloseMsg(msg *closeMsg) {
 				}
 			}()
 		})
+		if err != nil {
+			return
+		}
 
 	case *lnwire.ClosingSigned:
 		oClosingSigned, err := chanCloser.ReceiveClosingSigned(*typed)
@@ -5499,8 +6229,8 @@ func (p *Brontide) negotiateCloseErrHandler(cid lnwire.ChannelID,
 		// As the negotiations failed, we'll reset the channel state
 		// machine to ensure we act to on-chain events as normal.
 		chanCloser.Channel().ResetState()
-		if chanCloser.CloseRequest() != nil {
-			chanCloser.CloseRequest().Err <- err
+		if closeReq := chanCloser.CloseRequest(); closeReq != nil {
+			closeReq.CompleteErr(err)
 		}
 
 		p.deleteActiveChanCloser(
@@ -5638,16 +6368,22 @@ func (p *Brontide) updateNextRevocation(c *chanstate.OpenChannel) error {
 	// If we're being sent a new channel, and our existing channel doesn't
 	// have the next revocation, then we need to update the current
 	// existing channel.
-	if currentChan.RemoteNextRevocation() != nil {
+	if currentChan.RemoteNextRevocation().IsSome() {
 		return nil
 	}
 
 	p.log.Infof("Processing retransmitted ChannelReady for "+
 		"ChannelPoint(%v)", chanPoint)
 
-	nextRevoke := c.RemoteNextRevocation
+	nextRevoke, err := c.RemoteNextRevocation.UnwrapOrErr(
+		lnwallet.ErrNoNextRevocation,
+	)
+	if err != nil {
+		return fmt.Errorf("retransmitted channel has no next "+
+			"revocation: %w", err)
+	}
 
-	err := currentChan.InitNextRevocation(nextRevoke)
+	err = currentChan.InitNextRevocation(nextRevoke)
 	if err != nil {
 		return fmt.Errorf("unable to init next revocation: %w", err)
 	}
@@ -5743,7 +6479,7 @@ func (p *Brontide) addActiveChannel(c *lnpeer.NewChannel) error {
 
 	// We're using the old co-op close for this channel, so we don't need
 	// to init the new RBF chan closer.
-	if !p.rbfCoopCloseAllowed(lnChan.ChanType()) {
+	if !p.rbfCoopCloseAllowed(chanID, lnChan.ChanType()) {
 		return nil
 	}
 
@@ -6006,7 +6742,16 @@ func (p *Brontide) createHtlcValidator(dbChan *chanstate.OpenChannel,
 type CoopCloseUpdates struct {
 	UpdateChan chan interface{}
 
-	ErrChan chan error
+	// ErrPromise is resolved by whichever path ends the close, at most
+	// once, and never blocks the path that resolves it.
+	ErrPromise actor.Promise[error]
+}
+
+// ErrChan returns the channel that carries the error this close ended with,
+// and stays silent when it ends without one. It is derived from the promise so
+// that a caller waiting on channels sees no change.
+func (c *CoopCloseUpdates) ErrChan(ctx context.Context) chan error {
+	return (&htlcswitch.ChanClose{Err: c.ErrPromise}).ErrChan(ctx)
 }
 
 // ChanHasRbfCoopCloser returns true if the channel as identifier by the channel

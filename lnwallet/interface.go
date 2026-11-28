@@ -221,6 +221,39 @@ type TransactionSubscription interface {
 	Cancel()
 }
 
+// LeaseOutputOptions controls optional output lease behavior.
+type LeaseOutputOptions struct {
+	// ReleaseAfterSpendConfs keeps the persisted lease until the
+	// transaction spending the output reaches this confirmation count.
+	// Reorganizations reset maturity progress when they disconnect the
+	// spending block.
+	ReleaseAfterSpendConfs uint32
+}
+
+// OutputLeaserWithOptions is an optional wallet capability for callers that
+// require output lease behavior beyond the default WalletController contract.
+// Implementations must apply every non-zero option exactly or return an error.
+type OutputLeaserWithOptions interface {
+	// LeaseOutputWithOptions leases an output with the requested optional
+	// behavior. It returns the same sentinel errors as LeaseOutput and
+	// requires the global coin selection lock to be held. With a non-zero
+	// ReleaseAfterSpendConfs, the returned expiration is retained for
+	// compatibility but is not enforced.
+	LeaseOutputWithOptions(id wtxmgr.LockID, op wire.OutPoint,
+		duration time.Duration, opts LeaseOutputOptions) (
+		time.Time, error)
+}
+
+// WalletControllerWrapper exposes the controller wrapped by an adapter. The
+// nested controller is used to resolve optional capabilities that are not part
+// of the base WalletController interface.
+type WalletControllerWrapper interface {
+	// UnwrapWalletController returns the next controller in the adapter
+	// chain. Implementations must return a non-nil controller other than
+	// themselves.
+	UnwrapWalletController() WalletController
+}
+
 // WalletController defines an abstract interface for controlling a local Pure
 // Go wallet, a local or remote wallet via an RPC mechanism, or possibly even
 // a daemon assisted hardware wallet. This interface serves the purpose of
@@ -416,14 +449,24 @@ type WalletController interface {
 		accountFilter string) ([]*Utxo, error)
 
 	// ListTransactionDetails returns a list of all transactions which are
-	// relevant to the wallet over [startHeight;endHeight]. If start height
-	// is greater than end height, the transactions will be retrieved in
-	// reverse order. To include unconfirmed transactions, endHeight should
-	// be set to the special value -1. This will return transactions from
-	// the tip of the chain until the start height (inclusive) and
-	// unconfirmed transactions. The account parameter serves as a filter to
-	// retrieve the transactions relevant to a specific account. When
-	// empty, transactions of all wallet accounts are returned.
+	// relevant to the wallet over [startHeight;endHeight]. To include
+	// unconfirmed transactions, endHeight should be set to the special
+	// value -1. This will return transactions from the tip of the chain
+	// until the start height (inclusive) and unconfirmed transactions.
+	// The account parameter serves as a filter to retrieve the
+	// transactions relevant to a specific account. When empty,
+	// transactions of all wallet accounts are returned.
+	//
+	// NOTE: The returned confirmed transactions are ordered from the
+	// oldest to the newest when startHeight is not greater than
+	// endHeight. If startHeight is greater than endHeight, the blocks are
+	// read in reverse and the confirmed transactions are ordered from the
+	// newest to the oldest instead. For this comparison the special value
+	// -1 counts as the chain tip rather than as a negative height, so
+	// startHeight=0 with endHeight=-1 reads the blocks forward, oldest
+	// first. Unconfirmed transactions always come last. Pagination
+	// (indexOffset/maxTransactions) is applied over this ordering. Any
+	// presentation ordering is left to the caller.
 	ListTransactionDetails(startHeight, endHeight int32,
 		accountFilter string, indexOffset uint32,
 		maxTransactions uint32) ([]*TransactionDetail, uint64, uint64,

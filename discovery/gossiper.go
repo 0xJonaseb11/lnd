@@ -61,9 +61,24 @@ const (
 	// updates that we'll hold onto.
 	maxPrematureUpdates = 100
 
-	// maxFutureMessages tracks the max amount of future messages that
-	// we'll hold onto.
+	// maxFutureMessages tracks the max amount of ordinary future messages
+	// that we'll hold onto.
 	maxFutureMessages = 1000
+
+	// futureMsgMinSize is the minimum cache charge for a future message.
+	// Using the maximum wire body size preserves the count limit for
+	// ordinary messages while allowing larger decoded objects to receive a
+	// larger charge.
+	futureMsgMinSize = lnwire.MaxMsgBody
+
+	// maxFutureMsgCacheSize is the retained-memory budget for future
+	// messages.
+	maxFutureMsgCacheSize = maxFutureMessages * futureMsgMinSize
+
+	// futureFeatureEntrySize conservatively accounts for the map bucket,
+	// key, top-hash, and overflow storage retained by each decoded feature
+	// bit.
+	futureFeatureEntrySize = 16
 
 	// DefaultSubBatchDelay is the default delay we'll use when
 	// broadcasting the next announcement batch.
@@ -366,6 +381,9 @@ type Config struct {
 	// option_scid_alias channels.
 	IsAlias func(scid lnwire.ShortChannelID) bool
 
+	// ValidatePeerAlias rejects a peer alias that names another channel.
+	ValidatePeerAlias func(wire.OutPoint, lnwire.ShortChannelID) error
+
 	// SignAliasUpdate is used to re-sign a channel update using the
 	// remote's alias if the option-scid-alias feature bit was negotiated.
 	SignAliasUpdate func(u *lnwire.ChannelUpdate1) (*ecdsa.Signature,
@@ -591,7 +609,7 @@ func New(cfg Config, selfKeyDesc *keychain.KeyDescriptor) *AuthenticatedGossiper
 		selfKeyLoc:        selfKeyDesc.KeyLocator,
 		cfg:               &cfg,
 		networkMsgs:       make(chan *networkMsg),
-		futureMsgs:        newFutureMsgCache(maxFutureMessages),
+		futureMsgs:        newFutureMsgCache(maxFutureMsgCacheSize),
 		quit:              make(chan struct{}),
 		chanPolicyUpdates: make(chan *chanPolicyUpdateRequest),
 		prematureChannelUpdates: lru.NewCache[uint64, *cachedNetworkMsg]( //nolint: ll
@@ -788,12 +806,30 @@ type cachedFutureMsg struct {
 
 	// height is the block height.
 	height uint32
+
+	// size is the conservative amount of retained memory charged to the
+	// cache.
+	size uint64
 }
 
-// Size returns the size of the message.
+// Size returns the precomputed retained-memory charge of the message.
 func (c *cachedFutureMsg) Size() (uint64, error) {
-	// Return a constant 1.
-	return 1, nil
+	return c.size, nil
+}
+
+// futureMsgSize returns a conservative retained-memory charge for a future
+// message. The minimum charge preserves the previous 1,000-message bound.
+// Channel announcement feature maps receive an additional charge because
+// their decoded representation is much larger than their wire encoding.
+func futureMsgSize(msg lnwire.Message) uint64 {
+	size := uint64(futureMsgMinSize)
+
+	ann, ok := msg.(*lnwire.ChannelAnnouncement1)
+	if !ok || ann.Features == nil {
+		return size
+	}
+
+	return size + uint64(ann.Features.NumFeatures())*futureFeatureEntrySize
 }
 
 // resendFutureMessages takes a block height, resends all the future messages
@@ -2008,6 +2044,18 @@ func (d *AuthenticatedGossiper) processChanPolicyUpdate(ctx context.Context,
 			var defaultAlias lnwire.ShortChannelID
 			foundAlias, _ := d.cfg.GetAlias(chanID)
 			if foundAlias != defaultAlias {
+				if d.cfg.ValidatePeerAlias != nil {
+					err := d.cfg.ValidatePeerAlias(
+						edgeInfo.Info.ChannelPoint,
+						foundAlias,
+					)
+					if err != nil {
+						log.Errorf("peer alias "+
+							"collision: %v", err)
+
+						continue
+					}
+				}
 				chanUpdate.ShortChannelID = foundAlias
 
 				sig, err := d.cfg.SignAliasUpdate(chanUpdate)
@@ -2245,6 +2293,7 @@ func (d *AuthenticatedGossiper) isPremature(chanID lnwire.ShortChannelID,
 	cachedMsg := &cachedFutureMsg{
 		msg:    copied,
 		height: msgHeight,
+		size:   futureMsgSize(copied.msg),
 	}
 
 	// Increment the msg ID and add it to the cache.
@@ -3441,7 +3490,7 @@ func (d *AuthenticatedGossiper) handleChanUpdate(ctx context.Context,
 	// signs a different SCID than the database SCID, but since there will
 	// only be a difference if AuthProof == nil, this is fine.
 	update, err := models.ChanEdgePolicyFromWire(
-		chanInfo.ChannelID, upd,
+		chanInfo.ChannelID, chanInfo.Capacity, upd,
 	)
 	if err != nil {
 		completeGossipResult(nMsg.errPromise, err)
@@ -3483,6 +3532,23 @@ func (d *AuthenticatedGossiper) handleChanUpdate(ctx context.Context,
 		if nMsg.optionalMsgFields != nil {
 			remoteAlias := nMsg.optionalMsgFields.remoteAlias
 			if remoteAlias != nil {
+				if d.cfg.ValidatePeerAlias != nil {
+					err := d.cfg.ValidatePeerAlias(
+						chanInfo.ChannelPoint,
+						*remoteAlias,
+					)
+					if err != nil {
+						log.Errorf("peer alias "+
+							"collision: %v", err)
+
+						completeGossipResult(
+							nMsg.errPromise, err,
+						)
+
+						return nil, false
+					}
+				}
+
 				// The remoteAlias field was specified, meaning
 				// that we should replace the SCID in the
 				// update with the remote's alias. We'll also
@@ -3579,10 +3645,16 @@ func (d *AuthenticatedGossiper) handleAnnSig(ctx context.Context,
 		ann.ShortChannelID)
 
 	// By the specification, channel announcement proofs should be sent
-	// after some number of confirmations after channel was registered in
-	// bitcoin blockchain. Therefore, we check if the proof is mature.
+	// after some number of confirmations after the channel was registered
+	// in the bitcoin blockchain. Therefore, we check if the proof is
+	// mature. We only defer remote proofs: the funding manager creates our
+	// own half after its required confirmation depth and never sends it
+	// again, so caching it in the evictable, in-memory future message
+	// cache could lose it for good. Processing it immediately persists it
+	// in the waiting proof store and reliably delivers it to our
+	// counterparty.
 	d.Lock()
-	premature := d.isPremature(
+	premature := nMsg.isRemote && d.isPremature(
 		ann.ShortChannelID, d.cfg.ProofMatureDelta, nMsg,
 	)
 	if premature {
@@ -4009,13 +4081,6 @@ func (d *AuthenticatedGossiper) validateFundingTransaction(_ context.Context,
 		},
 	)
 	if err != nil {
-		// Mark the edge as a zombie so we won't try to re-validate it
-		// on start up.
-		zErr := d.cfg.Graph.MarkZombieEdge(scid.ToUint64())
-		if zErr != nil {
-			return wire.OutPoint{}, 0, nil, zErr
-		}
-
 		return wire.OutPoint{}, 0, nil, fmt.Errorf("%w: %w",
 			ErrInvalidFundingOutput, err)
 	}

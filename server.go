@@ -30,7 +30,9 @@ import (
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/autopilot"
+	"github.com/lightningnetwork/lnd/bolt12handler"
 	"github.com/lightningnetwork/lnd/brontide"
+	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/chanacceptor"
@@ -69,15 +71,18 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/nat"
 	"github.com/lightningnetwork/lnd/netann"
+	"github.com/lightningnetwork/lnd/offers"
 	"github.com/lightningnetwork/lnd/onionmessage"
 	paymentsdb "github.com/lightningnetwork/lnd/payments/db"
 	"github.com/lightningnetwork/lnd/peer"
 	"github.com/lightningnetwork/lnd/peernotifier"
 	"github.com/lightningnetwork/lnd/pool"
 	"github.com/lightningnetwork/lnd/queue"
+	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/routing/localchans"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/signal"
 	"github.com/lightningnetwork/lnd/subscribe"
 	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/lightningnetwork/lnd/ticker"
@@ -234,6 +239,10 @@ type server struct {
 
 	implCfg *ImplementationCfg
 
+	// interceptor is used to request a shutdown of the daemon, and to
+	// record the exit code that explains why.
+	interceptor signal.Interceptor
+
 	// identityECDH is an ECDH capable wrapper for the private key used
 	// to authenticate any incoming connections.
 	identityECDH keychain.SingleKeyECDH
@@ -357,6 +366,11 @@ type server struct {
 
 	htlcNotifier *htlcswitch.HtlcNotifier
 
+	// reputationMgr is the read-only local reputation subsystem. It is
+	// enabled by default and nil only when the experimental
+	// routing.no-reputation flag is set.
+	reputationMgr *reputation.Manager
+
 	witnessBeacon contractcourt.WitnessBeacon
 
 	breachArbitrator *contractcourt.BreachArbitrator
@@ -455,6 +469,13 @@ type server struct {
 	// limiting is disabled (e.g. when onion messaging itself is
 	// turned off).
 	onionLimiter onionmessage.IngressLimiter
+
+	// bolt12Handler handles incoming BOLT 12 invoice requests and
+	// generates signed invoices in response.
+	bolt12Handler *bolt12handler.Handler
+
+	// offerStore persists and queries BOLT 12 offers.
+	offerStore offers.Store
 
 	// txPublisher is a publisher with fee-bumping capability.
 	txPublisher *sweep.TxPublisher
@@ -658,6 +679,70 @@ func noiseDial(idKey keychain.SingleKeyECDH,
 	}
 }
 
+// subscribeFinalInvoiceHtlcs converts final switch events into invoice
+// outcomes. Cancellation joins the forwarder so registry shutdown cannot
+// leave a sender blocked on the invoice consumer.
+func (s *server) subscribeFinalInvoiceHtlcs() (
+	<-chan invoices.FinalHtlcOutcome, func(), error) {
+
+	client, err := s.htlcNotifier.SubscribeHtlcEvents()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	outcomes := make(chan invoices.FinalHtlcOutcome)
+	quit := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(outcomes)
+
+		for {
+			var update interface{}
+			select {
+			case u, ok := <-client.Updates():
+				if !ok {
+					return
+				}
+				update = u
+
+			case <-quit:
+				return
+			}
+
+			event, ok := update.(*htlcswitch.FinalHtlcEvent)
+			if !ok {
+				continue
+			}
+
+			outcome := invoices.FinalHtlcOutcome{
+				Key:      event.CircuitKey,
+				Settled:  event.Settled,
+				Offchain: event.Offchain,
+			}
+
+			select {
+			case outcomes <- outcome:
+			case <-quit:
+				return
+			}
+		}
+	}()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			close(quit)
+			client.Cancel()
+			wg.Wait()
+		})
+	}
+
+	return outcomes, cancel, nil
+}
+
 // newServer creates a new instance of the server which is to listen using the
 // passed listener address.
 //
@@ -671,7 +756,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	leaderElector cluster.LeaderElector,
 	implCfg *ImplementationCfg,
 	remoteSignerClientFactory func() (rpcwallet.RemoteSignerClient,
-		error)) (*server, error) {
+		error), interceptor signal.Interceptor) (*server, error) {
 
 	var (
 		err         error
@@ -728,17 +813,10 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 	// If taproot channels are enabled, we also enable the RBF cooperative
 	// close protocol, as it is required for taproot channel
-	// interoperability.
-	//
-	// Exception: when taproot-overlay channels are enabled we do NOT
-	// auto-enable RBF, because the RBF coop close state machine does not
-	// yet thread through the AuxCloser hook that overlay channels rely on
-	// to build the aux-aware close transaction. Forcing RBF on for a
-	// node that holds overlay channels would silently break their coop
-	// closes.
-	if cfg.ProtocolOptions.TaprootChans &&
-		!cfg.ProtocolOptions.TaprootOverlayChans {
-
+	// interoperability. Taproot overlay channels only use the RBF flow
+	// if the aux closer supports it for the channel, so this is safe to
+	// enable for them as well.
+	if cfg.ProtocolOptions.TaprootChans {
 		cfg.ProtocolOptions.RbfCoopClose = true
 	}
 
@@ -796,6 +874,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	s := &server{
 		cfg:            cfg,
 		implCfg:        implCfg,
+		interceptor:    interceptor,
 		graphDB:        dbs.GraphDB,
 		v1Graph:        v1Graph,
 		chanStateDB:    chanStateDB,
@@ -850,6 +929,8 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 		onionMessageServer: subscribe.NewServer(),
 
+		offerStore: dbs.OfferDB,
+
 		actorSystem: actor.NewActorSystem(),
 
 		tlsManager: tlsManager,
@@ -870,11 +951,38 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		clock.NewDefaultClock(), cfg.Invoices.HoldExpiryDelta,
 		uint32(currentHeight), currentHash, cc.ChainNotifier,
 	)
+
+	s.htlcNotifier = htlcswitch.NewHtlcNotifier(time.Now)
+
+	// The registry learns from the final htlc outcomes when an invoice it
+	// released the preimage for is irrevocably settled.
+	registryConfig.FinalHtlcSource = invoices.NewFinalHtlcSource(
+		chanStateDB, s.subscribeFinalInvoiceHtlcs,
+	)
+
 	s.invoices = invoices.NewRegistry(
 		dbs.InvoiceDB, expiryWatcher, &registryConfig,
 	)
 
-	s.htlcNotifier = htlcswitch.NewHtlcNotifier(time.Now)
+	// BOLT 12 needs native SQL, so set it up only with the offer store.
+	if s.offerStore != nil {
+		signer := bolt12handler.NewKeyRingSigner(
+			cc.KeyRing, nodeKeyDesc.KeyLocator,
+			nodeKeyECDH.PubKey(),
+		)
+		replier := bolt12handler.NewServerOnionReplier(s)
+
+		// Use the final CLTV delta of BOLT 11 invoices.
+		s.bolt12Handler, err = bolt12handler.NewHandler(
+			s.offerStore, s.invoices, replier, signer, nil,
+			clock.NewDefaultClock(),
+			*s.cfg.ActiveNetParams.GenesisHash,
+			uint16(cfg.Bitcoin.TimeLockDelta),
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	thresholdSats := btcutil.Amount(cfg.MaxFeeExposure)
 	thresholdMSats := lnwire.NewMSatFromSatoshis(thresholdSats)
@@ -895,11 +1003,43 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		return nil, err
 	}
 
+	// Forwarding responses live in the channel state database, which the
+	// switch reaches through the concrete store.
+	chanStateStore := dbs.ChanStateDB.ChannelStateDB()
+
+	// Construct the read-only local reputation subsystem, which is enabled
+	// by default. It only observes HTLC forwarding to compute and log
+	// reputation; it never affects routing (log-only). When disabled via
+	// no-reputation, repMgrIface stays a nil interface so the switch skips
+	// the hooks entirely. Nothing is persisted, so reputation is re-accrued
+	// from live traffic on restart.
+	var repMgrIface htlcswitch.ReputationManager
+	if !cfg.Routing.NoReputation {
+		s.reputationMgr, err = reputation.NewManager(
+			reputation.DefaultConfig(), clock.NewDefaultClock(),
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// Wrap the manager in a panic boundary before handing it to
+		// the switch: the hooks run on the forwarding goroutine, so a
+		// bug in the (log-only) subsystem must never take down HTLC
+		// forwarding.
+		repMgrIface = htlcswitch.NewGuardedReputationManager(
+			s.reputationMgr,
+		)
+	}
+
+	//nolint:ll
 	s.htlcSwitch, err = htlcswitch.New(htlcswitch.Config{
 		DB:                   dbs.ChanStateDB,
 		FetchAllOpenChannels: s.chanStateDB.FetchAllOpenChannels,
 		FetchAllChannels:     s.chanStateDB.FetchAllChannels,
 		FetchClosedChannels:  s.chanStateDB.FetchClosedChannels,
+		CheckFwdResponse:     chanStateStore.CheckFwdResponse,
+		FetchFwdResponses:    chanStateStore.FetchFwdResponses,
+		DeleteFwdResponse:    chanStateStore.DeleteFwdResponse,
 		LocalChannelClose: func(pubKey []byte,
 			request *htlcswitch.ChanClose) {
 
@@ -914,22 +1054,24 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 			peer.HandleLocalCloseChanReqs(request)
 		},
-		FwdingLog:              dbs.ChanStateDB.ForwardingLog(),
-		SwitchPackager:         channeldb.NewSwitchPackager(),
-		ExtractErrorEncrypter:  s.sphinxPayment.ExtractErrorEncrypter,
-		FetchLastChannelUpdate: s.fetchLastChanUpdate(),
-		Notifier:               s.cc.ChainNotifier,
-		HtlcNotifier:           s.htlcNotifier,
-		FwdEventTicker:         ticker.New(htlcswitch.DefaultFwdEventInterval),
-		LogEventTicker:         ticker.New(htlcswitch.DefaultLogInterval),
-		AckEventTicker:         ticker.New(htlcswitch.DefaultAckInterval),
-		AllowCircularRoute:     cfg.AllowCircularRoute,
-		RejectHTLC:             cfg.RejectHTLC,
-		Clock:                  clock.NewDefaultClock(),
-		MailboxDeliveryTimeout: cfg.Htlcswitch.MailboxDeliveryTimeout,
-		MaxFeeExposure:         thresholdMSats,
-		SignAliasUpdate:        s.signAliasUpdate,
-		IsAlias:                aliasmgr.IsAlias,
+		FwdingLog:                dbs.ChanStateDB.ForwardingLog(),
+		SwitchPackager:           channeldb.NewSwitchPackager(),
+		ExtractErrorEncrypter:    s.sphinxPayment.ExtractErrorEncrypter,
+		FetchLastChannelUpdate:   s.fetchLastChanUpdate(),
+		Notifier:                 s.cc.ChainNotifier,
+		HtlcNotifier:             s.htlcNotifier,
+		ReputationManager:        repMgrIface,
+		FwdEventTicker:           ticker.New(htlcswitch.DefaultFwdEventInterval),
+		LogEventTicker:           ticker.New(htlcswitch.DefaultLogInterval),
+		AckEventTicker:           ticker.New(htlcswitch.DefaultAckInterval),
+		AllowCircularRoute:       cfg.AllowCircularRoute,
+		RejectHTLC:               cfg.RejectHTLC,
+		Clock:                    clock.NewDefaultClock(),
+		MailboxDeliveryTimeout:   cfg.Htlcswitch.MailboxDeliveryTimeout,
+		MaxFeeExposure:           thresholdMSats,
+		SignAliasUpdate:          s.signAliasUpdate,
+		IsAlias:                  aliasmgr.IsAlias,
+		ExternalPaymentLifecycle: build.SwitchRPC,
 	}, uint32(currentHeight))
 	if err != nil {
 		return nil, err
@@ -963,7 +1105,17 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		IsChannelActive:          s.htlcSwitch.HasActiveLink,
 		ApplyChannelUpdate:       s.applyChannelUpdate,
 		DB:                       s.chanStateDB,
-		Graph:                    dbs.GraphDB,
+
+		// The manager signs v1 channel updates from the stored
+		// policies, so it reads the v1 graph.
+		//
+		// TODO(gossip-v2): once lnd can build and sign v2 channel
+		// updates, enable and disable a channel on every version it is
+		// announced on, rather than on the preferred version only.
+		// Otherwise nodes on the other version keep seeing the old
+		// status. This means toggling DisableFlags for v2 instead of
+		// ChannelFlags.
+		Graph: v1Graph,
 	}
 
 	chanStatusMgr, err := netann.NewChanStatusManager(chanStatusMgrCfg)
@@ -1140,6 +1292,11 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		AssumeChannelValid:  cfg.Routing.AssumeChannelValid,
 		StrictZombiePruning: strictPruning,
 		IsAlias:             aliasmgr.IsAlias,
+		IsClosedChannel: func(chanPoint wire.OutPoint,
+			scid lnwire.ShortChannelID) (bool, error) {
+
+			return isClosedChannel(chanStateDB, chanPoint, scid)
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("can't create graph builder: %w", err)
@@ -1161,6 +1318,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		ClosedSCIDs:               s.fetchClosedChannelSCIDs(),
 		TrafficShaper:             implCfg.TrafficShaper,
 		KeepFailedPaymentAttempts: cfg.KeepFailedPaymentAttempts,
+		ExternalPaymentLifecycle:  build.SwitchRPC,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("can't create router: %w", err)
@@ -1213,6 +1371,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		MaxChannelUpdateBurst:   cfg.Gossip.MaxChannelUpdateBurst,
 		ChannelUpdateInterval:   cfg.Gossip.ChannelUpdateInterval,
 		IsAlias:                 aliasmgr.IsAlias,
+		ValidatePeerAlias:       s.validatePeerAlias,
 		SignAliasUpdate:         s.signAliasUpdate,
 		FindBaseByAlias:         s.aliasMgr.FindBaseSCID,
 		GetAlias:                s.aliasMgr.GetPeerAlias,
@@ -1337,17 +1496,31 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		Budget:              s.cfg.Sweeper.Budget,
 	})
 
+	// closeLinkCtx bounds every close request started by the closure
+	// below to the daemon's own lifetime. It is derived once, rather
+	// than inside the closure, because a request's context must
+	// outlive the call that starts it: the closure returns as soon as
+	// the request has been handed to the switch, and cancelling on
+	// that return would expire the context the request itself is still
+	// selecting on, making it look to the close paths as though the
+	// caller had gone away. Its cancel is deliberately not called,
+	// since quitting the daemon is what ends it.
+	closeLinkCtx, _ := lnutils.ContextFromQuit(s.quit)
+
 	// Construct a closure that wraps the htlcswitch's CloseLink method.
 	closeLink := func(chanPoint *wire.OutPoint,
 		closureType contractcourt.ChannelCloseType) {
 		// TODO(conner): Properly respect the update and error channels
 		// returned by CloseLink.
 
-		// Instruct the switch to close the channel.  Provide no close out
-		// delivery script or target fee per kw because user input is not
-		// available when the remote peer closes the channel.
+		// Instruct the switch to close the channel. Provide no close
+		// out delivery script or target fee per kw because user input
+		// is not available when the remote peer closes the channel.
+		// The request this starts is resolved by whichever path
+		// finishes the close.
+
 		s.htlcSwitch.CloseLink(
-			context.Background(), chanPoint, closureType, 0, 0, nil,
+			closeLinkCtx, chanPoint, closureType, 0, 0, nil,
 		)
 	}
 
@@ -1528,7 +1701,15 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	deleteAliasEdge := func(scid lnwire.ShortChannelID) (
 		*models.ChannelEdgePolicy, error) {
 
-		info, e1, e2, err := s.graphDB.FetchChannelEdgesByID(
+		// The funding manager re-adds the channel with the returned
+		// policy and announces it with a v1 channel update, so the
+		// lookup and the deletion both stay on v1.
+		//
+		// TODO(gossip-v2): once the funding manager can announce
+		// channels on v2, delete the alias edge on every version it
+		// was added with, and re-add each version with that version's
+		// policy, instead of using the preferred version.
+		info, e1, e2, err := s.v1Graph.FetchChannelEdgesByID(
 			context.TODO(), scid.ToUint64(),
 		)
 		if errors.Is(err, graphdb.ErrEdgeNotFound) {
@@ -1552,7 +1733,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			ourPolicy = e2
 		}
 
-		if ourPolicy == nil {
+		if info == nil || ourPolicy == nil {
 			// Something is wrong, so return an error.
 			return nil, fmt.Errorf("we don't have an edge")
 		}
@@ -1560,6 +1741,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		err = s.v1Graph.DeleteChannelEdges(
 			context.TODO(), false, false, scid.ToUint64(),
 		)
+
 		return ourPolicy, err
 	}
 
@@ -1577,6 +1759,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			ProcessChannelReadyWait: cfg.Dev.ChannelReadyWait(),
 			MaxWaitNumBlocksFundingConf: cfg.Dev.
 				GetMaxWaitNumBlocksFundingConf(),
+			AllowStaticRemoteKey: cfg.Dev.GetAllowStaticRemoteKey(),
 		}
 
 		reservationTimeout = cfg.Dev.GetReservationTimeout()
@@ -1747,6 +1930,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			s.cfg.MaxCommitFeeRateAnchors * 1000).FeePerKWeight(),
 		DeleteAliasEdge:      deleteAliasEdge,
 		AliasManager:         s.aliasMgr,
+		ValidatePeerAlias:    s.validatePeerAlias,
 		IsSweeperOutpoint:    s.sweeper.IsSweeperOutpoint,
 		AuxFundingController: implCfg.AuxFundingController,
 		AuxSigner:            implCfg.AuxSigner,
@@ -1846,6 +2030,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 				channel, commitHeight, 0, nil,
 				implCfg.AuxLeafStore,
 				implCfg.AuxContractResolver,
+				implCfg.AuxSigner,
 			)
 			if err != nil {
 				return nil, 0, err
@@ -2078,6 +2263,9 @@ func (s *server) createLivenessMonitor(ctx context.Context, cfg *Config,
 		cfg.HealthChecks.ChainCheck.Timeout,
 		cfg.HealthChecks.ChainCheck.Backoff,
 		chainBackendAttempts,
+		healthcheck.WithFailureCallback(exitCodeOnFailure(
+			s.interceptor, signal.ExitCodeChainBackend,
+		)),
 	)
 
 	diskCheck := healthcheck.NewObservation(
@@ -2104,6 +2292,9 @@ func (s *server) createLivenessMonitor(ctx context.Context, cfg *Config,
 		cfg.HealthChecks.DiskCheck.Timeout,
 		cfg.HealthChecks.DiskCheck.Backoff,
 		cfg.HealthChecks.DiskCheck.Attempts,
+		healthcheck.WithFailureCallback(exitCodeOnFailure(
+			s.interceptor, signal.ExitCodeDiskSpace,
+		)),
 	)
 
 	tlsHealthCheck := healthcheck.NewObservation(
@@ -2128,6 +2319,9 @@ func (s *server) createLivenessMonitor(ctx context.Context, cfg *Config,
 		cfg.HealthChecks.TLSCheck.Timeout,
 		cfg.HealthChecks.TLSCheck.Backoff,
 		cfg.HealthChecks.TLSCheck.Attempts,
+		healthcheck.WithFailureCallback(exitCodeOnFailure(
+			s.interceptor, signal.ExitCodeTLSCert,
+		)),
 	)
 
 	checks := []*healthcheck.Observation{
@@ -2152,6 +2346,9 @@ func (s *server) createLivenessMonitor(ctx context.Context, cfg *Config,
 			cfg.HealthChecks.TorConnection.Timeout,
 			cfg.HealthChecks.TorConnection.Backoff,
 			cfg.HealthChecks.TorConnection.Attempts,
+			healthcheck.WithFailureCallback(exitCodeOnFailure(
+				s.interceptor, signal.ExitCodeTorConnection,
+			)),
 		)
 		checks = append(checks, torConnectionCheck)
 	}
@@ -2196,6 +2393,9 @@ func (s *server) createLivenessMonitor(ctx context.Context, cfg *Config,
 			outerTimeout,
 			cfg.HealthChecks.RemoteSigner.Backoff,
 			cfg.HealthChecks.RemoteSigner.Attempts,
+			healthcheck.WithFailureCallback(exitCodeOnFailure(
+				s.interceptor, signal.ExitCodeRemoteSigner,
+			)),
 		)
 		checks = append(checks, rsConnectionCheck)
 	}
@@ -2238,6 +2438,9 @@ func (s *server) createLivenessMonitor(ctx context.Context, cfg *Config,
 			cfg.HealthChecks.LeaderCheck.Timeout,
 			cfg.HealthChecks.LeaderCheck.Backoff,
 			cfg.HealthChecks.LeaderCheck.Attempts,
+			healthcheck.WithFailureCallback(exitCodeOnFailure(
+				s.interceptor, signal.ExitCodeLeaderStatus,
+			)),
 		)
 
 		checks = append(checks, leaderCheck)
@@ -2253,6 +2456,18 @@ func (s *server) createLivenessMonitor(ctx context.Context, cfg *Config,
 	)
 
 	return nil
+}
+
+// exitCodeOnFailure returns a health check failure callback that records code
+// as the exit code of the process. The monitor fires it right before it
+// requests shutdown through the critical logger, which records the generic
+// critical error code, so the code for the failed check is the one kept.
+func exitCodeOnFailure(interceptor signal.Interceptor,
+	code signal.ExitCode) func() {
+
+	return func() {
+		interceptor.SetExitCode(code)
+	}
 }
 
 // Started returns true if the server has been started, and false otherwise.
@@ -2321,6 +2536,32 @@ func (s *server) Start(ctx context.Context) error {
 		if err := s.onionMessageServer.Start(); err != nil {
 			startErr = err
 			return
+		}
+
+		if s.bolt12Handler != nil {
+			cleanup = cleanup.add(func() error {
+				s.bolt12Handler.Stop()
+
+				return nil
+			})
+			resolver := bolt12handler.NewGraphIntroResolver(
+				s.graphDB,
+			)
+			ourPub := s.identityECDH.PubKey()
+			peeler := onionmessage.NewHopPeeler(
+				s.sphinxOnionMsg,
+				onionmessage.NewGraphNodeResolver(
+					s.graphDB, ourPub,
+				),
+				ourPub,
+			)
+			err := s.bolt12Handler.Start(
+				ctx, s, resolver, peeler,
+			)
+			if err != nil {
+				startErr = err
+				return
+			}
 		}
 
 		if s.hostAnn != nil {
@@ -2405,6 +2646,14 @@ func (s *server) Start(ctx context.Context) error {
 		if err := s.htlcNotifier.Start(); err != nil {
 			startErr = err
 			return
+		}
+
+		if s.reputationMgr != nil {
+			cleanup = cleanup.add(s.reputationMgr.Stop)
+			if err := s.reputationMgr.Start(); err != nil {
+				startErr = err
+				return
+			}
 		}
 
 		if s.towerClientMgr != nil {
@@ -2652,39 +2901,9 @@ func (s *server) Start(ctx context.Context) error {
 
 		// If peers are specified as a config option, we'll add those
 		// peers first.
-		for _, peerAddrCfg := range s.cfg.AddPeers {
-			parsedPubkey, parsedHost, err := lncfg.ParseLNAddressPubkey(
-				peerAddrCfg,
-			)
-			if err != nil {
-				startErr = fmt.Errorf("unable to parse peer "+
-					"pubkey from config: %v", err)
-				return
-			}
-			addr, err := parseAddr(parsedHost, s.cfg.net)
-			if err != nil {
-				startErr = fmt.Errorf("unable to parse peer "+
-					"address provided as a config option: "+
-					"%v", err)
-				return
-			}
-
-			peerAddr := &lnwire.NetAddress{
-				IdentityKey: parsedPubkey,
-				Address:     addr,
-				ChainNet:    s.cfg.ActiveNetParams.Net,
-			}
-
-			err = s.ConnectToPeer(
-				peerAddr, true,
-				s.cfg.ConnectionTimeout,
-			)
-			if err != nil {
-				startErr = fmt.Errorf("unable to connect to "+
-					"peer address provided as a config "+
-					"option: %v", err)
-				return
-			}
+		if err := s.connectToConfigPeers(); err != nil {
+			startErr = err
+			return
 		}
 
 		// Subscribe to NodeAnnouncements that advertise new addresses
@@ -2842,8 +3061,13 @@ func (s *server) Stop() error {
 		if err := s.sphinxPayment.Stop(); err != nil {
 			srvrLog.Warnf("failed to stop sphinx: %v", err)
 		}
+		// Stop the invoice registry first. A running invoice request
+		// can wait in the registry until the registry stops.
 		if err := s.invoices.Stop(); err != nil {
 			srvrLog.Warnf("failed to stop invoices: %v", err)
+		}
+		if s.bolt12Handler != nil {
+			s.bolt12Handler.Stop()
 		}
 		if err := s.interceptableSwitch.Stop(); err != nil {
 			srvrLog.Warnf("failed to stop interceptable "+
@@ -2892,6 +3116,12 @@ func (s *server) Stop() error {
 		}
 		if err := s.htlcNotifier.Stop(); err != nil {
 			srvrLog.Warnf("failed to stop htlcNotifier: %v", err)
+		}
+		if s.reputationMgr != nil {
+			if err := s.reputationMgr.Stop(); err != nil {
+				srvrLog.Warnf("failed to stop reputationMgr: "+
+					"%v", err)
+			}
 		}
 
 		// Update channel.backup file. Make sure to do it before
@@ -3917,19 +4147,40 @@ func (s *server) prunePersistentPeerConnection(compressedPubKey [33]byte) {
 	pubKeyStr := string(compressedPubKey[:])
 
 	s.mu.Lock()
-	if perm, ok := s.persistentPeers[pubKeyStr]; ok && !perm {
-		delete(s.persistentPeers, pubKeyStr)
-		delete(s.persistentPeersBackoff, pubKeyStr)
-		delete(s.persistentPeerAddrs, pubKeyStr)
-		s.cancelConnReqs(pubKeyStr, nil)
-		s.mu.Unlock()
+	defer s.mu.Unlock()
 
-		srvrLog.Infof("Pruned peer %x from persistent connections, "+
-			"peer has no open channels", compressedPubKey)
+	permanent, tracked := s.persistentPeers[pubKeyStr]
+	if !tracked || permanent {
+		return
+	}
+
+	// A pending channel is persisted before WatchNewChannel registers it
+	// under s.mu. Keep the database check and prune under the same lock
+	// so either the check sees the channel or its registration follows
+	// the prune.
+	pubKey, err := btcec.ParsePubKey(compressedPubKey[:])
+	if err != nil {
+		srvrLog.Errorf("Unable to parse persistent peer key: %v", err)
 
 		return
 	}
-	s.mu.Unlock()
+
+	channels, err := s.chanStateDB.FetchOpenChannels(pubKey)
+	if err != nil {
+		srvrLog.Errorf("Unable to fetch channels for peer %x: %v",
+			compressedPubKey, err)
+
+		return
+	}
+	if len(channels) != 0 {
+		return
+	}
+
+	s.bannedPersistentPeerConnection(pubKeyStr)
+
+	srvrLog.Infof("Pruned peer %x from persistent connections, "+
+		"peer has no open channels", compressedPubKey)
+
 }
 
 // bannedPersistentPeerConnection does not actually "ban" a persistent peer. It
@@ -4473,6 +4724,45 @@ func (s *server) SubscribeOnionMessages() (*subscribe.Client, error) {
 	return s.onionMessageServer.Subscribe()
 }
 
+// offerChains returns the offer_chains of an offer for the chain with the
+// given genesis hash. BOLT 12 says to omit the field for Bitcoin mainnet,
+// which a reader assumes when the field is absent. Other chains need it, so
+// that a payer can check the chain.
+func offerChains(genesisHash chainhash.Hash) [][32]byte {
+	if genesisHash == *chaincfg.MainNetParams.GenesisHash {
+		return nil
+	}
+
+	return [][32]byte{genesisHash}
+}
+
+// CreateOffer creates a new BOLT 12 offer, persists it in the offer
+// store, and returns the encoded offer string and offer hash. The caller
+// checks that the offer store is set.
+func (s *server) CreateOffer(ctx context.Context,
+	description string, amountMsat uint64,
+	absoluteExpiry uint64,
+	quantityMax fn.Option[uint64]) (*offers.CreateOfferResult, error) {
+
+	identity := fn.NewLeft[
+		*btcec.PublicKey, []lnwire.BlindedPath,
+	](s.identityECDH.PubKey())
+
+	chains := offerChains(*s.cfg.ActiveNetParams.GenesisHash)
+
+	return offers.CreateOffer(
+		ctx, s.offerStore, clock.NewDefaultClock(),
+		offers.CreateOfferParams{
+			Identity:       identity,
+			Description:    description,
+			AmountMsat:     amountMsat,
+			AbsoluteExpiry: absoluteExpiry,
+			QuantityMax:    quantityMax,
+			Chains:         chains,
+		},
+	)
+}
+
 // notifyOpenChannelPeerEvent updates the access manager's maps and then calls
 // the channelNotifier's NotifyOpenChannelEvent.
 func (s *server) notifyOpenChannelPeerEvent(op wire.OutPoint,
@@ -4517,6 +4807,16 @@ func (s *server) notifyFundingTimeoutPeerEvent(op wire.OutPoint,
 			"channel[%v] pending close",
 			remotePub.SerializeCompressed(), op)
 	}
+	// Stop watching the timed-out channel and forget it, so the chain
+	// arbitrator no longer processes blocks for a channel that will never
+	// open and the peer is not kept as a persistent connection.
+	if err := s.chainArb.ResolveContract(op); err != nil {
+		srvrLog.Errorf("Unable to resolve timed-out channel "+
+			"%v: %v", op, err)
+	}
+	var remotePubKey [33]byte
+	copy(remotePubKey[:], remotePub.SerializeCompressed())
+	s.prunePersistentPeerConnection(remotePubKey)
 
 	if errors.Is(err, ErrNoMoreRestrictedAccessSlots) {
 		// If we encounter an error while attempting to disconnect the
@@ -5210,6 +5510,51 @@ func (s *server) removePeerUnsafe(ctx context.Context, p *peer.Brontide) {
 	}()
 }
 
+// connectToConfigPeers requests a persistent connection to every peer given
+// via the addpeer config option. A peer that is already connected is skipped,
+// since the listener is active at this point and the peer may have connected
+// to us before we got to it.
+func (s *server) connectToConfigPeers() error {
+	for _, peerAddrCfg := range s.cfg.AddPeers {
+		parsedPubkey, parsedHost, err := lncfg.ParseLNAddressPubkey(
+			peerAddrCfg,
+		)
+		if err != nil {
+			return fmt.Errorf("unable to parse peer pubkey from "+
+				"config: %w", err)
+		}
+		addr, err := parseAddr(parsedHost, s.cfg.net)
+		if err != nil {
+			return fmt.Errorf("unable to parse peer address "+
+				"provided as a config option: %w", err)
+		}
+
+		peerAddr := &lnwire.NetAddress{
+			IdentityKey: parsedPubkey,
+			Address:     addr,
+			ChainNet:    s.cfg.ActiveNetParams.Net,
+		}
+
+		err = s.ConnectToPeer(peerAddr, true, s.cfg.ConnectionTimeout)
+
+		// Being connected to the peer is the goal of the option, so
+		// an existing connection is not an error.
+		var alreadyConnected *errPeerAlreadyConnected
+		if errors.As(err, &alreadyConnected) {
+			srvrLog.Infof("Peer %v provided as a config option is "+
+				"already connected", peerAddr)
+
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("unable to connect to peer address "+
+				"provided as a config option: %w", err)
+		}
+	}
+
+	return nil
+}
+
 // ConnectToPeer requests that the server connect to a Lightning Network peer
 // at the specified address. This function will *block* until either a
 // connection is established, or the initial handshake process fails.
@@ -5502,6 +5847,62 @@ func (s *server) fetchLastChanUpdate() func(lnwire.ShortChannelID) (
 	}
 }
 
+// validatePeerAlias prevents a peer from naming an unrelated channel in its
+// channel_ready alias. Callers repeat this check before signing because the
+// graph can gain an edge after the alias is first received. Aliases inside
+// the reserved alias range are exempt, since nodes allocate aliases from
+// that range independently and equal aliases across peers are legitimate.
+func (s *server) validatePeerAlias(outpoint wire.OutPoint,
+	alias lnwire.ShortChannelID) error {
+
+	return validatePeerAlias(
+		outpoint, alias, s.graphBuilder.GetChannelByID,
+	)
+}
+
+type chanAliasLookup func(lnwire.ShortChannelID) (
+	*models.ChannelEdgeInfo,
+	*models.ChannelEdgePolicy,
+	*models.ChannelEdgePolicy,
+	error,
+)
+
+func validatePeerAlias(outpoint wire.OutPoint,
+	alias lnwire.ShortChannelID, lookup chanAliasLookup,
+) error {
+
+	// Aliases inside the reserved alias range are always accepted: each
+	// node allocates its own aliases from that range independently, so
+	// two peers can legitimately use the same alias SCID. Only a collision
+	// with a channel SCID outside that range is rejected, since a real
+	// channel SCID can never fall inside the alias range, and a peer
+	// claiming one names a channel it doesn't own.
+	if aliasmgr.IsAlias(alias) {
+		return nil
+	}
+
+	info, _, _, err := lookup(alias)
+	if errors.Is(err, graphdb.ErrEdgeNotFound) ||
+		errors.Is(err, graphdb.ErrGraphNoEdgesFound) ||
+		errors.Is(err, graphdb.ErrGraphNotFound) {
+
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf(
+			"lookup peer alias %v: %w", alias, err,
+		)
+	}
+	if info.ChannelPoint != outpoint {
+		return fmt.Errorf(
+			"peer alias %v collides with channel %v",
+			alias, info.ChannelPoint,
+		)
+	}
+
+	return nil
+}
+
 // applyChannelUpdate applies the channel update to the different sub-systems of
 // the server. The useAlias boolean denotes whether or not to send an alias in
 // place of the real SCID.
@@ -5520,6 +5921,11 @@ func (s *server) applyChannelUpdate(update *lnwire.ChannelUpdate1,
 	if useAlias {
 		foundAlias, _ := s.aliasMgr.GetPeerAlias(chanID)
 		if foundAlias != defaultAlias {
+			if err := s.validatePeerAlias(
+				*op, foundAlias,
+			); err != nil {
+				return err
+			}
 			peerAlias = &foundAlias
 		}
 	}
@@ -5767,6 +6173,35 @@ func calculateNodeAnnouncementTimestamp(persistedTime,
 	return currentTime
 }
 
+// resolveSelfNodeAlias applies the configured alias or reuses a valid stored
+// alias. An alias which predates the writer rules falls back to the node key.
+func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
+	lnwire.NodeAlias, error) {
+
+	if configured != "" {
+		alias, err := lnwire.NewNodeAlias(configured)
+		if err != nil {
+			return alias, fmt.Errorf(
+				"invalid configured alias: %w", err,
+			)
+		}
+
+		return alias, nil
+	}
+
+	if stored != "" {
+		alias, err := lnwire.NewNodeAlias(stored)
+		if err == nil {
+			return alias, nil
+		}
+
+		srvrLog.Warnf("Replacing an invalid persisted node alias with "+
+			"the default alias: %v", err)
+	}
+
+	return lnwire.NewNodeAlias(hex.EncodeToString(nodePub[:10]))
+}
+
 // setSelfNode configures and sets the server's self node. It sets the node
 // announcement, signs it, and updates the source node in the graph. When
 // determining values such as color and alias, the method prioritizes values
@@ -5824,7 +6259,7 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 	}
 
 	var (
-		alias          = s.cfg.Alias
+		storedAlias    string
 		nodeLastUpdate = time.Now()
 	)
 
@@ -5849,11 +6284,7 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 
 		// If an alias is not specified in the config, we'll use the
 		// source node's alias.
-		if alias == "" {
-			srcNode.Alias.WhenSome(func(s string) {
-				alias = s
-			})
-		}
+		storedAlias = srcNode.Alias.UnwrapOr("")
 
 		// If the `externalip` is not specified in the config, it means
 		// `addrs` will be empty, we'll use the source node's addresses.
@@ -5864,12 +6295,7 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 		}
 
 	case errors.Is(err, graphdb.ErrSourceNodeNotSet):
-		// If an alias is not specified in the config, we'll use the
-		// default, which is the first 10 bytes of the serialized
-		// pubkey.
-		if alias == "" {
-			alias = hex.EncodeToString(nodePub[:10])
-		}
+		// A fresh graph has no persisted alias.
 
 	// If the above cases are not matched, then we have an unhandled non
 	// nil error.
@@ -5877,7 +6303,9 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 		return fmt.Errorf("unable to fetch source node: %w", err)
 	}
 
-	nodeAlias, err := lnwire.NewNodeAlias(alias)
+	nodeAlias, err := resolveSelfNodeAlias(
+		s.cfg.Alias, storedAlias, nodePub,
+	)
 	if err != nil {
 		return err
 	}
@@ -5929,4 +6357,65 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 	s.currentNodeAnn = nodeAnn
 
 	return nil
+}
+
+// closedChannelSource is the part of the channel state database that's needed
+// to tell whether one of our channels has closed.
+type closedChannelSource interface {
+	// FetchClosedChannel returns the close summary of the channel with the
+	// given funding outpoint.
+	FetchClosedChannel(chanID *wire.OutPoint) (
+		*channeldb.ChannelCloseSummary, error)
+
+	// FetchClosedChannels returns all close summaries, or only the pending
+	// ones if pendingOnly is set.
+	FetchClosedChannels(pendingOnly bool) (
+		[]*channeldb.ChannelCloseSummary, error)
+}
+
+// isClosedChannel returns whether we have a close summary for one of our
+// channels. The channel is looked up by its funding outpoint, unless that's the
+// zero outpoint, as it is for an edge we only know from gossip. Then we fall
+// back to matching its short channel ID against our close summaries. That's a
+// scan, but it's only for such edges, once per prune.
+func isClosedChannel(db closedChannelSource, chanPoint wire.OutPoint,
+	scid lnwire.ShortChannelID) (bool, error) {
+
+	if chanPoint == (wire.OutPoint{}) {
+		return isClosedSCID(db, scid)
+	}
+
+	_, err := db.FetchClosedChannel(&chanPoint)
+	if errors.Is(err, channeldb.ErrClosedChannelNotFound) {
+		return false, nil
+	}
+
+	return err == nil, err
+}
+
+// isClosedSCID returns whether we have a close summary for the channel with the
+// given short channel ID. An all-zero ID never matches, as a channel whose
+// funding never confirmed can be archived without one.
+func isClosedSCID(db closedChannelSource,
+	scid lnwire.ShortChannelID) (bool, error) {
+
+	if scid.ToUint64() == 0 {
+		return false, nil
+	}
+
+	summaries, err := db.FetchClosedChannels(false)
+	if errors.Is(err, channeldb.ErrNoClosedChannels) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	for _, summary := range summaries {
+		if summary.ShortChanID == scid {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
